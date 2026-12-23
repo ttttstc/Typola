@@ -1,3 +1,4 @@
+import { materializeDocSource } from '../../../services/markdownAnalysisService';
 import { EditorState, StateEffect, StateField, type Extension } from '@codemirror/state';
 import { Decoration, EditorView, WidgetType } from '@codemirror/view';
 import { detectFrontmatter } from '../../../services/markdownAnalysisService';
@@ -28,7 +29,7 @@ export function frontmatterFoldExtension(): Extension {
 }
 
 function build(state: EditorState, expanded: boolean) {
-  const range = detectFrontmatter(state.doc.toString());
+  const range = detectFrontmatter(materializeDocSource(state));
   if (!range || expanded || state.selection.ranges.some((selection) => selection.from <= range.to && selection.to >= range.from)) return Decoration.none;
   return Decoration.set([Decoration.replace({ widget: new FrontmatterWidget(), block: true }).range(range.from, range.to)]);
 }

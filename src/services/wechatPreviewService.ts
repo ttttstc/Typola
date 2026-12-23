@@ -197,7 +197,7 @@ const ALLOWED_TAGS = [
   'ul', 'ol', 'li',
   'table', 'thead', 'tbody', 'tfoot', 'tr', 'th', 'td',
   'div', 'section', 'span',
-  'a', 'img',
+  'a', 'img', 'mark', 'input',
   'details', 'summary',
 ];
 
@@ -206,6 +206,7 @@ const ALLOWED_ATTR = [
   'colspan', 'rowspan',
   'align', 'width', 'height',
   'class', 'style',
+  'type', 'checked',
 ];
 
 const ALLOWED_CLASS_NAME = /^(?:hljs(?:-[a-z0-9_-]+)?|language-[a-z0-9_-]+)$/i;
@@ -701,6 +702,17 @@ function sanitizeHtmlExportArticleFragment(articleHtml: string): string {
   template.content.querySelectorAll('[id]').forEach((element) => {
     element.removeAttribute('id');
   });
+  template.content.querySelectorAll('input').forEach((input) => {
+    if (input.type !== 'checkbox') {
+      input.remove();
+      return;
+    }
+    const task = document.createElement('input');
+    task.type = 'checkbox';
+    task.defaultChecked = input.hasAttribute('checked');
+    task.disabled = true;
+    input.replaceWith(task);
+  });
   sanitizeUrlAttributes(template.content);
   normalizeSafeArticleClasses(template.content);
   sanitizeInlineStyleAttributes(template.content);
@@ -1037,8 +1049,11 @@ export function wrapWechatArticleHtml(renderedHtml: string): string {
 }
 
 function extractPlainTextFromSafeHtml(safeHtml: string): string {
-  const container = document.createElement('div');
+  const container = document.implementation.createHTMLDocument().body;
   container.innerHTML = safeHtml;
+  container.querySelectorAll('input[type="checkbox"]').forEach((input) => {
+    input.replaceWith(input.hasAttribute('checked') ? '☑' : '☐');
+  });
   container.querySelectorAll('br').forEach((element) => {
     element.replaceWith(document.createTextNode('\n'));
   });
@@ -1131,7 +1146,7 @@ export async function exportHtmlDocument(
   html: string,
   fileName: string,
   defaultPath = createHtmlExportFileName(fileName),
-  assets?: { documentPath: string; destination: string },
+  documentPath?: string,
 ): Promise<WechatHtmlExportResult> {
 
   if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
@@ -1145,12 +1160,8 @@ export async function exportHtmlDocument(
     });
     if (!path) return 'cancelled';
 
-    let content = html;
-    if (assets) {
-      const { mkdir, copyFile } = await import('@tauri-apps/plugin-fs');
-      content = await (await import('./exportAssetResolver')).copyHtmlExportAssets(html, path, assets.documentPath, assets.destination, { mkdir, copyFile });
-    }
-    await writeTextFile(path, content);
+    const { embedExportImages } = await import('./exportAssetResolver');
+    await writeTextFile(path, await embedExportImages(html, documentPath));
     return 'saved';
   }
 

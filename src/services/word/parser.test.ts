@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { DEFAULT_PRESET_ID, getPreset } from './config';
-import { parseLines, resolveWordImagePath } from './parser';
+import { markdownToDocx, parseLines } from './parser';
 
 function findDocxAttribute(node: unknown, name: string): unknown {
   if (!node || typeof node !== 'object') return undefined;
@@ -61,14 +61,21 @@ describe('parseLines', () => {
   });
 });
 
-describe('resolveWordImagePath', () => {
-  it('resolves relative images beside the source document', () => {
-    expect(resolveWordImagePath('./assets/chart.png', 'D:\\docs')).toBe('D:\\docs\\assets\\chart.png');
-    expect(resolveWordImagePath('../shared/chart.png', '/home/demo/docs')).toBe('/home/demo/docs/../shared/chart.png');
-  });
+describe('Word 图片读取范围', () => {
+  it.each(['../shared/chart.png', 'C:\\images\\chart.png', '/images/chart.png'])(
+    '对文稿目录外的 %s 报告错误，不生成缺图的 Word',
+    async (path) => {
+      await expect(markdownToDocx(`![图](${path})`, undefined, {
+        filePath: 'D:\\docs\\draft.md',
+      })).rejects.toThrow('相对路径');
+    },
+  );
 
-  it('preserves absolute image paths', () => {
-    expect(resolveWordImagePath('C:\\images\\chart.png', 'D:\\docs')).toBe('C:\\images\\chart.png');
-    expect(resolveWordImagePath('/images/chart.png', '/home/demo/docs')).toBe('/images/chart.png');
+  it('代码围栏和文首元数据内的图片标记不触发读取', async () => {
+    const source = [
+      '---', 'draft: ![图](../hidden.png)', '---',
+      '~~~md', '![图](../example.png)', '~~~',
+    ].join('\n');
+    await expect(markdownToDocx(source)).resolves.toBeInstanceOf(Blob);
   });
 });

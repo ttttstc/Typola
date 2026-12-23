@@ -1,5 +1,5 @@
 import type { TocItem } from '../types/document';
-import { analyzeMarkdown } from '../services/markdownAnalysisService';
+import { BACKGROUND_ANALYSIS_LENGTH, navigationHeadings } from '../services/markdownAnalysisService';
 
 export const RIGHT_PANEL_MIN_WIDTH = 320;
 export const RIGHT_PANEL_MAX_WIDTH = 760;
@@ -54,7 +54,8 @@ export function imageExtensionFromMime(type: string): string {
 }
 
 export function extractToc(content: string): TocItem[] {
-  return analyzeMarkdown(content).headings.map(({ level, text }, index) => ({ level, text, id: `toc-${index}` }));
+  if (content.length >= BACKGROUND_ANALYSIS_LENGTH) return [];
+  return navigationHeadings(content).map(({ level, text }, index) => ({ level, text, id: `toc-${index}` }));
 }
 
 export function toUpdateErrorMessage(error: unknown): string {

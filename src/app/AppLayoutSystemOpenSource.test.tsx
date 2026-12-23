@@ -61,8 +61,14 @@ vi.mock('../components/editor/cm6/Cm6MarkdownEditorPane', () => ({
   },
 }));
 
-function bytesOf(value: string): number[] {
-  return Array.from(new TextEncoder().encode(value));
+function bytesOf(value: string): ArrayBuffer {
+  const data = new TextEncoder().encode(value);
+  const header = new TextEncoder().encode(JSON.stringify({ size: data.length, hash: 'abc', modifiedAt: null }));
+  const snapshot = new Uint8Array(4 + header.length + data.length);
+  new DataView(snapshot.buffer).setUint32(0, header.length, true);
+  snapshot.set(header, 4);
+  snapshot.set(data, 4 + header.length);
+  return snapshot.buffer;
 }
 
 function flushPromises(): Promise<void> {
@@ -126,7 +132,7 @@ describe('AppLayout system open source editing', () => {
     tauriFsMock.readTextFile.mockRejectedValue(new Error('frontend fs scope denied'));
     tauriCoreMock.invoke.mockImplementation(async (command: string) => {
       if (command === 'pending_opened_paths') return ['/tmp/materials.html'];
-      if (command === 'read_opened_document') return bytesOf(source);
+      if (command === 'read_opened_document_snapshot') return bytesOf(source);
       return undefined;
     });
 
@@ -139,11 +145,11 @@ describe('AppLayout system open source editing', () => {
 
     await act(async () => {
       await waitUntil(() => tauriCoreMock.invoke.mock.calls.some(([command]) => (
-        command === 'read_opened_document'
+        command === 'read_opened_document_snapshot'
       )));
     });
 
-    expect(tauriCoreMock.invoke).toHaveBeenCalledWith('read_opened_document', {
+    expect(tauriCoreMock.invoke).toHaveBeenCalledWith('read_opened_document_snapshot', {
       path: '/tmp/materials.html',
     });
     expect(tauriFsMock.readTextFile).not.toHaveBeenCalled();
@@ -194,7 +200,7 @@ describe('AppLayout system open source editing', () => {
     });
     expect(host.querySelector('.workspace-root-path')?.textContent ?? '').toContain('/tmp/notes.md');
     expect(tauriCoreMock.invoke.mock.calls.some(([command, payload]) => (
-      command === 'read_opened_document'
+      command === 'read_opened_document_snapshot'
         && (payload as { path: string } | undefined)?.path === '/tmp/notes.md'
     ))).toBe(false);
 

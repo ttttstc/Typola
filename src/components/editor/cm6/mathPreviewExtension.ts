@@ -1,3 +1,4 @@
+import { inCode } from './markdownSyntaxRanges';
 import { ensureSyntaxTree, syntaxTree } from '@codemirror/language';
 import { type EditorState, type Extension, StateField } from '@codemirror/state';
 import { Decoration, type DecorationSet, EditorView, ViewPlugin, type ViewUpdate, WidgetType } from '@codemirror/view';
@@ -68,6 +69,7 @@ function collectInlineMathRanges(view: EditorView, includeCursor = false): MathR
       while ((match = matcher.exec(line.text)) !== null) {
         const from = line.from + match.index;
         const to = from + match[0].length;
+        if (inCode(state, from) || inCode(state, to - 1)) continue;
         if (includeCursor || !cursorTouches(state, from, to)) {
           ranges.push({ from, to, source: match[1] ?? '', block: false });
         }
@@ -100,6 +102,7 @@ function collectDollarMathRanges(source: string, state: EditorState): MathRange[
     const prefixLength = match[0].startsWith('\r\n') ? 2 : match[0].startsWith('\n') ? 1 : 0;
     const from = matchStart + prefixLength;
     const to = matchStart + match[0].length;
+    if (inCode(state, from)) continue;
     if (!opening) {
       opening = { from, to };
       continue;
@@ -116,7 +119,10 @@ function collectDollarMathRanges(source: string, state: EditorState): MathRange[
 function collectBlockMathRanges(state: EditorState): MathRange[] {
   const ranges: MathRange[] = [];
   const source = materializeDocSource(state);
-  const tree = ensureSyntaxTree(state, state.doc.length, 1000) ?? syntaxTree(state);
+  if (!/(?:`{3,}|~{3,})[ \t]*(?:math|katex)\b/iu.test(source)) {
+    return source.includes('$$') ? collectDollarMathRanges(source, state) : [];
+  }
+  const tree = ensureSyntaxTree(state, state.doc.length, 8) ?? syntaxTree(state);
   tree.iterate({ enter(node: any) {
     if (node.name !== 'FencedCode') return;
     const info = node.node.getChild('CodeInfo');
@@ -146,7 +152,7 @@ export function mathPreviewExtension(themeId = 'light'): Extension[] {
       this.ranges = this.allRanges.filter((range) => !cursorTouches(this.view.state, range.from, range.to));
     }
     update(update: ViewUpdate): void {
-      if (update.docChanged || update.viewportChanged) {
+      if (update.docChanged || update.viewportChanged || syntaxTree(update.startState) !== syntaxTree(update.state)) {
         this.refreshRanges();
         this.decorations = buildInlineDecorations(this.ranges, themeId);
         return;
@@ -167,7 +173,8 @@ export function mathPreviewExtension(themeId = 'light'): Extension[] {
       ), true);
     },
     update(decorations, transaction) {
-      if (transaction.docChanged || transaction.selection || transaction.reconfigured) {
+      if (transaction.docChanged || transaction.selection || transaction.reconfigured
+        || syntaxTree(transaction.startState) !== syntaxTree(transaction.state)) {
         return Decoration.set(collectBlockMathRanges(transaction.state).map(({ from, to, source, block }) =>
           Decoration.replace({ widget: new MathWidget(source, block, themeId, () => {}), block: true }).range(from, to),
         ), true);

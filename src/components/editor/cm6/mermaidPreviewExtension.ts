@@ -1,4 +1,5 @@
 import { ensureSyntaxTree, syntaxTree, syntaxTreeAvailable } from '@codemirror/language';
+import { materializeDocSource } from '../../../services/markdownAnalysisService';
 import { StateEffect, type EditorState, type Extension, StateField } from '@codemirror/state';
 import { Decoration, type DecorationSet, EditorView, ViewPlugin, WidgetType } from '@codemirror/view';
 import DOMPurify from 'dompurify';
@@ -287,8 +288,9 @@ class MermaidWidget extends WidgetType {
 }
 
 function collectMermaidRanges(state: EditorState): Array<{ from: number; to: number; source: string }> {
+  if (!/mermaid/i.test(materializeDocSource(state))) return [];
   const ranges: Array<{ from: number; to: number; source: string }> = [];
-  const tree = ensureSyntaxTree(state, state.doc.length, 1000) ?? syntaxTree(state);
+  const tree = ensureSyntaxTree(state, state.doc.length, 8) ?? syntaxTree(state);
   tree.iterate({ enter(node: any) {
     if (node.name !== 'FencedCode') return;
     // 语言标记从 fence 行文本解析（剥引用标记后取 ``` 后的内容），
@@ -360,6 +362,7 @@ const mermaidSyntaxRescanPlugin = ViewPlugin.fromClass(class {
 
   private schedule(): void {
     if (isSyntaxTreeComplete(this.view.state) || this.timer !== null) return;
+    if (!/mermaid/i.test(materializeDocSource(this.view.state))) return;
     this.deadline = Date.now() + 3000;
     this.timer = window.setInterval(() => {
       if (isSyntaxTreeComplete(this.view.state)) {

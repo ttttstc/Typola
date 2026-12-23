@@ -1,6 +1,6 @@
 import type { DefaultEncoding } from '../services/settingsService';
 
-export type LineEnding = 'LF' | 'CRLF';
+export type LineEnding = 'LF' | 'CRLF' | 'CR';
 
 export type DocumentFingerprint = {
   size: number;

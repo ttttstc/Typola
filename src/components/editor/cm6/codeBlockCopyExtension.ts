@@ -3,17 +3,18 @@
 //   widget 按钮(绝对定位到块首行右上角,样式见 app.css);
 // - 点击写入 CodeText 内容(不含 fence 行),按钮短暂变为"已复制";
 // - mermaid/math 围栏块已由对应 preview 扩展整块替换,跳过避免装饰冲突;
-// - 复用 mermaidPreviewExtension 的 StateField + ensureSyntaxTree 模式。
+// - 只读取视口内已解析的代码块，后台解析推进时刷新。
 
-import { ensureSyntaxTree, syntaxTree } from '@codemirror/language';
-import { StateField, type EditorState, type Extension } from '@codemirror/state';
-import { Decoration, EditorView, WidgetType, type DecorationSet } from '@codemirror/view';
+import { ensureSyntaxTree, forceParsing, syntaxTree, syntaxTreeAvailable } from '@codemirror/language';
+import { materializeDocSource } from '../../../services/markdownAnalysisService';
+import type { EditorState, Extension } from '@codemirror/state';
+import { Decoration, ViewPlugin, WidgetType, type EditorView, type ViewUpdate, type DecorationSet } from '@codemirror/view';
 import { writeText } from '../../../services/clipboardService';
 
 export const CODE_COPY_BUTTON_CLASS = 'typola-cm6-code-copy';
 
 /** 已由专门扩展整块替换的围栏语言,不再挂复制按钮。 */
-const REPLACED_INFO_RE = /^(?:mermaid|math)$/iu;
+const REPLACED_INFO_RE = /^(?:mermaid|math|katex)$/iu;
 
 // 严格重叠判定:光标位于闭合 fence 之后(如文档以代码块结尾、光标在末尾)
 // 不算"进入块内",按钮保持可见;光标在块内(from < pos < to)才隐藏。
@@ -80,10 +81,12 @@ class CodeCopyWidget extends WidgetType {
 const COPY_ICON_SVG =
   '<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"></rect><path d="M10.5 5.5v-2a1.5 1.5 0 0 0-1.5-1.5H4A1.5 1.5 0 0 0 2.5 3.5v5A1.5 1.5 0 0 0 4 10h1.5"></path></svg>';
 
-function collectCodeBlockRanges(state: EditorState): Array<{ from: number; code: string }> {
+function collectCodeBlockRanges({ state, viewport }: EditorView): Array<{ from: number; code: string }> {
+  const source = materializeDocSource(state);
+  if (!source.includes('```') && !source.includes('~~~')) return [];
   const ranges: Array<{ from: number; code: string }> = [];
-  const tree = ensureSyntaxTree(state, state.doc.length, 1000) ?? syntaxTree(state);
-  tree.iterate({ enter(node: any) {
+  const tree = ensureSyntaxTree(state, viewport.to, 8) ?? syntaxTree(state);
+  tree.iterate({ from: viewport.from, to: viewport.to, enter(node) {
     if (node.name !== 'FencedCode') return;
     const info = node.node.getChild('CodeInfo');
     const code = node.node.getChild('CodeText');
@@ -95,25 +98,47 @@ function collectCodeBlockRanges(state: EditorState): Array<{ from: number; code:
   return ranges;
 }
 
-function buildCopyButtonDecorations(state: EditorState): DecorationSet {
-  return Decoration.set(collectCodeBlockRanges(state).map(({ from, code }) =>
+function buildCopyButtonDecorations(view: EditorView): DecorationSet {
+  return Decoration.set(collectCodeBlockRanges(view).map(({ from, code }) =>
     Decoration.widget({ widget: new CodeCopyWidget(code), side: -1 }).range(from),
   ), true);
 }
 
 export function codeBlockCopyExtension(): Extension {
-  const copyField = StateField.define<DecorationSet>({
-    create: buildCopyButtonDecorations,
-    update(decorations, transaction) {
-      if (
-        transaction.docChanged || transaction.selection || transaction.reconfigured
-        || syntaxTree(transaction.startState).length !== syntaxTree(transaction.state).length
-      ) {
-        return buildCopyButtonDecorations(transaction.state);
+  return ViewPlugin.fromClass(class {
+    decorations: DecorationSet;
+    private timer: number | undefined;
+    private attempts = 0;
+    private destroyed = false;
+
+    constructor(view: EditorView) {
+      this.decorations = buildCopyButtonDecorations(view);
+      this.schedule(view);
+    }
+    update(update: ViewUpdate) {
+      if (update.docChanged || update.selectionSet || update.viewportChanged
+        || syntaxTree(update.startState) !== syntaxTree(update.state)) {
+        this.decorations = buildCopyButtonDecorations(update.view);
       }
-      return decorations;
-    },
-    provide: (field) => EditorView.decorations.from(field),
-  });
-  return [copyField];
+      if (update.docChanged || update.viewportChanged) this.attempts = 0;
+      this.schedule(update.view);
+    }
+    private schedule(view: EditorView) {
+      if (this.timer !== undefined || this.attempts >= 60
+        || syntaxTreeAvailable(view.state, view.viewport.to)) return;
+      const source = materializeDocSource(view.state);
+      if (!source.includes('```') && !source.includes('~~~')) return;
+      this.timer = window.setTimeout(() => {
+        this.timer = undefined;
+        if (this.destroyed) return;
+        this.attempts += 1;
+        forceParsing(view, view.viewport.to, 8);
+        this.schedule(view);
+      }, 50);
+    }
+    destroy() {
+      this.destroyed = true;
+      if (this.timer !== undefined) window.clearTimeout(this.timer);
+    }
+  }, { decorations: plugin => plugin.decorations });
 }

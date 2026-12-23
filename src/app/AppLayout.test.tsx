@@ -198,7 +198,7 @@ describe('AppLayout update flow', () => {
     expect(host.querySelector('.find-panel')).not.toBeNull();
   });
 
-  it('prompts first, then downloads and installs after one click', async () => {
+  it('提示保存并关闭后打开发行页，不在应用内安装更新', async () => {
     const availableUpdate = {
       status: 'available',
       version: '0.3.11',
@@ -206,8 +206,7 @@ describe('AppLayout update flow', () => {
       update: {},
     } as Extract<UpdateCheckResult, { status: 'available' }>;
     updateServiceMock.checkForAppUpdate.mockResolvedValue(availableUpdate);
-    updateServiceMock.downloadAppUpdate.mockResolvedValue(undefined);
-    updateServiceMock.installDownloadedAppUpdate.mockResolvedValue(undefined);
+    updateServiceMock.openReleaseForVersion.mockResolvedValue(undefined);
 
     await act(async () => {
       root.render(<AppLayout />);
@@ -232,8 +231,13 @@ describe('AppLayout update flow', () => {
       await flushPromises();
     });
 
-    expect(updateServiceMock.downloadAppUpdate).toHaveBeenCalledTimes(1);
-    expect(updateServiceMock.installDownloadedAppUpdate).toHaveBeenCalledTimes(1);
+    expect(dialogServiceMock.messageDialog).toHaveBeenCalledWith(
+      '请先保存文稿并关闭 Typola，再从发行页面下载并安装更新。', { title: '发现新版本' },
+    );
+    expect(updateServiceMock.openReleaseForVersion).toHaveBeenCalledTimes(1);
+    expect(updateServiceMock.openReleaseForVersion).toHaveBeenCalledWith('0.3.11');
+    expect(updateServiceMock.downloadAppUpdate).not.toHaveBeenCalled();
+    expect(updateServiceMock.installDownloadedAppUpdate).not.toHaveBeenCalled();
   });
 
   it('persists ignored version and suppresses the matching automatic update', async () => {
@@ -335,16 +339,15 @@ describe('AppLayout update flow', () => {
     expect(updateServiceMock.installDownloadedAppUpdate).not.toHaveBeenCalled();
   });
 
-  it('stops before install when the document changes during download', async () => {
-    let finishDownload: () => void = () => {};
+  it('更新提示期间完成的文稿修改仍保留，且不会启动安装', async () => {
+    let closeMessage: () => void = () => {};
     updateServiceMock.checkForAppUpdate.mockResolvedValue({
       status: 'available',
       version: '2.0.6',
       update: {},
     } as Extract<UpdateCheckResult, { status: 'available' }>);
-    updateServiceMock.downloadAppUpdate.mockImplementation(() => new Promise((resolve) => {
-      finishDownload = resolve;
-    }));
+    dialogServiceMock.messageDialog.mockImplementationOnce(() => new Promise((resolve) => { closeMessage = resolve; }));
+    updateServiceMock.openReleaseForVersion.mockResolvedValue(undefined);
 
     await act(async () => {
       root.render(<AppLayout />);
@@ -359,13 +362,17 @@ describe('AppLayout update flow', () => {
       await flushPromises();
     });
     await act(async () => {
-      editorPaneMock.onChange?.('# 下载期间的新修改');
-      finishDownload();
+      editorPaneMock.onChange?.('# 提示期间的新修改');
+      closeMessage();
+      await flushPromises();
       await flushPromises();
     });
 
+    expect(editorPaneMock.source).toBe('# 提示期间的新修改');
+    expect(host.querySelector('.editor-tab-dirty-dot')).not.toBeNull();
+    expect(updateServiceMock.openReleaseForVersion).toHaveBeenCalledWith('2.0.6');
+    expect(updateServiceMock.downloadAppUpdate).not.toHaveBeenCalled();
     expect(updateServiceMock.installDownloadedAppUpdate).not.toHaveBeenCalled();
-    expect(host.textContent).toContain('有未保存的修改');
   });
 
   it('opens a file path delivered by the desktop system open event', async () => {
@@ -781,7 +788,7 @@ describe('AppLayout update flow', () => {
       await flushPromises();
     });
 
-    expect(fileServiceMock.saveFileAs).toHaveBeenCalledWith(openedFile, 'UTF-8');
+    expect(fileServiceMock.saveFileAs).toHaveBeenCalledWith(openedFile, 'UTF-8', expect.any(Function));
     expect(host.textContent).not.toContain('已保存');
     expect(host.querySelector('.status-save-state')).toBeNull();
   });
@@ -1058,7 +1065,7 @@ describe('AppLayout update flow', () => {
       await flushPromises();
     });
 
-    expect(fileServiceMock.saveFile).toHaveBeenCalledWith(expect.objectContaining({ path: '' }));
+    expect(fileServiceMock.saveFile).toHaveBeenCalledWith(expect.objectContaining({ path: '' }), 'UTF-8', expect.any(Function));
     expect(tauriWindowMock.destroy).not.toHaveBeenCalled();
     expect(host.querySelector('[aria-label="关闭 未命名.md"]')).not.toBeNull();
     expect(preventDefault).toHaveBeenCalledTimes(1);

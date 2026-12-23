@@ -59,7 +59,7 @@ async function waitForPreviewCall(count: number): Promise<void> {
 async function renderReadyPreview(
   root: Root,
   host: HTMLElement,
-  options: { source?: string; renderedHtml?: string; fileName?: string } = {},
+  options: { source?: string; renderedHtml?: string; fileName?: string; filePath?: string } = {},
 ): Promise<void> {
   const expectedPreviewCallCount = previewCalls.length + 1;
   await act(async () => {
@@ -67,6 +67,7 @@ async function renderReadyPreview(
       <WechatPreviewPane
         source={options.source ?? '# 标题'}
         fileName={options.fileName}
+        filePath={options.filePath}
         onClose={() => undefined}
       />,
     );
@@ -121,6 +122,7 @@ describe('WechatPreviewPane', () => {
       configurable: true,
       value: undefined,
     });
+    vi.unstubAllGlobals();
     vi.clearAllMocks();
   });
 
@@ -143,6 +145,8 @@ describe('WechatPreviewPane', () => {
       root.render(<WechatPreviewPane source="新 source" onClose={() => undefined} />);
       await flushPromises();
     });
+    expect(queryActionButton(host, '导出 HTML').disabled).toBe(true);
+    expect(queryActionButton(host, '复制富文本 HTML').disabled).toBe(true);
     await waitForPreviewCall(2);
     expect(previewCalls).toHaveLength(2);
     expect(host.querySelector('.wechat-preview-article-shell')?.textContent ?? '').not.toContain('旧文章');
@@ -161,6 +165,44 @@ describe('WechatPreviewPane', () => {
       await flushPromises();
     });
     expect(host.querySelector('.wechat-preview-article-shell')?.textContent).toContain('新文章');
+  });
+
+  it('相同正文切换目录时立即停用旧结果，已打开的保存对话框仍按原图目录导出', async () => {
+    const originalPath = 'D:\\甲\\草稿.md';
+    let finishSave!: (path: string) => void;
+    const pendingSave = new Promise<string>((resolve) => { finishSave = resolve; });
+    let output = '';
+    const invoke = vi.fn(async (command: string, payload: Uint8Array) => {
+      if (command === 'plugin:dialog|save') return pendingSave;
+      if (command === 'plugin:fs|write_text_file') output = new TextDecoder().decode(payload);
+      if (command === 'read_export_image') return Uint8Array.of(1, 2, 3).buffer;
+    });
+    vi.stubGlobal('__TAURI_INTERNALS__', {
+      invoke,
+      convertFileSrc: () => 'http://asset.localhost/local.png',
+    });
+    await renderReadyPreview(root, host, {
+      filePath: originalPath,
+      renderedHtml: '<h1>标题</h1><img src="./local.png">',
+    });
+    expect(host.querySelector('img')?.src).toBe('http://asset.localhost/local.png');
+    await act(async () => {
+      queryActionButton(host, '导出 HTML').click();
+      await flushPromises();
+    });
+    await act(async () => {
+      root.render(<WechatPreviewPane source="# 标题" filePath="D:/乙/草稿.md" onClose={() => undefined} />);
+    });
+    expect(queryActionButton(host, '导出 HTML').disabled).toBe(true);
+    await act(async () => {
+      finishSave('D:\\输出\\草稿.html');
+      await vi.waitFor(() => expect(output).toContain('data:image/png;base64,AQID'));
+    });
+    expect(invoke).toHaveBeenCalledWith('read_export_image', {
+      documentPath: originalPath, src: './local.png',
+    }, undefined);
+    expect(output).not.toContain('asset.localhost');
+    expect(host.textContent).not.toContain('HTML 已导出');
   });
 
   it('shows an error when export rendering rejects and recovers on the next successful source', async () => {

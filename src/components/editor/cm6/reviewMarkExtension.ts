@@ -35,6 +35,7 @@ function buildMarks(doc: string, comments: readonly ReviewComment[], filePath?: 
 /** Mark lines containing active review anchors without mutating editor DOM. */
 export function reviewMarkExtension(options: ReviewMarkOptions = {}): Extension {
   const comments = options.comments ?? [];
+  if (!comments.length) return [];
   return StateField.define<DecorationSet>({
     create(state) {
       return buildMarks(state.doc.toString(), comments, options.filePath);

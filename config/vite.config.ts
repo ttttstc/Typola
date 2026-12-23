@@ -2,6 +2,7 @@ import { fileURLToPath } from 'node:url'
 import { defineConfig } from 'vitest/config'
 import react from '@vitejs/plugin-react'
 import { perfStub } from './vite-plugin-perf-stub'
+import { atomicViewport } from './vite-plugin-atomic-viewport'
 
 const projectRoot = fileURLToPath(new URL('..', import.meta.url))
 const nodeModule = String.raw`node_modules[\\/]`
@@ -11,7 +12,19 @@ const tsBeltCjs = fileURLToPath(new URL('../node_modules/@mobily/ts-belt/dist/cj
 export default defineConfig({
   root: projectRoot,
   base: './',
-  plugins: [react(), perfStub()],
+  plugins: [
+    atomicViewport(), react(), perfStub(),
+    {
+      name: 'typola-katex-woff2',
+      apply: 'build',
+      enforce: 'pre',
+      transform(css, id) {
+        // 桌面 WebView 均支持 WOFF2。保留每个字族和字重，避免重复打包旧字体。
+        if (!id.replaceAll('\\', '/').split('?')[0].endsWith('/katex/dist/katex.min.css')) return
+        return css.replace(/(format\("woff2"\)),url\([^)]+\.woff\) format\("woff"\),url\([^)]+\.ttf\) format\("truetype"\)/gu, '$1')
+      },
+    },
+  ],
   resolve: {
     // 上游依赖的 ESM 产物引用了无扩展名目录,改用同包 CJS 入口;
     // 表格包本身仍使用 ESM,避免产生第二份 CodeMirror 单例。
@@ -21,6 +34,7 @@ export default defineConfig({
   },
   // 实验候选仓库包含独立 demo HTML 与未安装依赖；开发服务器只扫描应用入口。
   optimizeDeps: {
+    exclude: ['@atomic-editor/editor', 'codemirror-markdown-tables'],
     entries: ['index.html'],
   },
   server: {
@@ -42,6 +56,11 @@ export default defineConfig({
               name: 'editor-core-vendor',
               test: new RegExp(`${nodeModule}(@codemirror[\\/](state|view)|style-mod|w3c-keyname|crelt)[\\/]`),
               priority: 47,
+            },
+            {
+              name: 'markdown-parser',
+              test: new RegExp(`${nodeModule}@lezer[\\/](markdown|common|highlight)[\\/]`),
+              priority: 48,
             },
             {
               name: 'editor-language-vendor',
@@ -95,7 +114,7 @@ export default defineConfig({
     deps: {
       optimizer: {
         client: {
-          include: ['@atomic-editor/editor'],
+          exclude: ['@atomic-editor/editor', 'codemirror-markdown-tables'],
         },
       },
     },

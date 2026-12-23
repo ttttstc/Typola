@@ -7,13 +7,13 @@ const TABLE = [
   '| 4 | 5 | 6 |',
 ].join('\n');
 
-async function openTable(page: Page): Promise<void> {
+async function openTable(page: Page, source = TABLE): Promise<void> {
   await page.getByRole('button', { name: '源码模式' }).click();
   await expect(page.locator('.cm-editor')).toBeVisible();
   await page.locator('.cm-content').click();
-  await page.keyboard.insertText(TABLE);
+  await page.keyboard.insertText(source);
   await page.getByRole('button', { name: '源码模式' }).click();
-  await page.locator('.cm-content').click();
+  await page.locator('.cm-content').first().click();
   await page.keyboard.press('Control+End');
   await expect(page.locator('.tbl-table')).toBeVisible();
 }
@@ -119,4 +119,95 @@ test('table context menu deletes the complete table as one CM6 change', async ({
 
   await page.getByRole('button', { name: '源码模式' }).click();
   await expect(page.locator('.cm-content')).not.toContainText('| A | B | C |');
+});
+
+test('编辑不等宽表格后撤销还原原始间距，重做恢复单元格修改', async ({ page }) => {
+  const source = '开头\n\n| 表头一 | 表头二 |\n| --- | --- |\n| 甲 | 非等宽内容 |\n| 长中文 | 乙 |\n\n结尾';
+  await page.goto('/');
+  await openTable(page, source);
+  await page.locator('.tbl-table-body .tbl-cell-view').nth(1).click();
+  await expect(page.locator('.tbl-cell-editor .cm-content')).toBeVisible();
+  await page.keyboard.press('End');
+  await page.keyboard.insertText('改');
+  await expect(page.locator('.tbl-cell-editor .cm-content')).toContainText('非等宽内容改');
+  await page.keyboard.press('Control+z');
+  await page.getByRole('button', { name: '源码模式', exact: true }).click();
+  const lines = page.locator('.cm-content > .cm-line');
+  await expect.poll(() => lines.allTextContents()).toEqual(source.split('\n'));
+  await page.locator('.cm-content').first().click();
+  await page.keyboard.press('Control+y');
+  await expect(page.locator('.cm-content').first()).toContainText('非等宽内容改');
+});
+
+test('位于文末的表格直接显示且不增加换行', async ({ page }) => {
+  const source = '前\n\n| A | B |\n| --- | --- |\n| 甲 | 乙 |';
+  await page.goto('/');
+  await page.getByRole('button', { name: '源码模式', exact: true }).click();
+  const content = page.locator('.cm-content').first();
+  await content.click();
+  await page.keyboard.insertText(source);
+  await page.keyboard.press('Control+Home');
+  await page.getByRole('button', { name: '渲染模式', exact: true }).click();
+  await expect(page.locator('.tbl-table')).toBeVisible();
+  await page.getByRole('button', { name: '源码模式', exact: true }).click();
+  await expect.poll(() => page.locator('.cm-content > .cm-line').allTextContents()).toEqual(source.split('\n'));
+});
+
+test('多于表头列的数据保持可编辑，修改其他行不丢失', async ({ page }) => {
+  const source = '前\n\n| A | B |\n| --- | --- |\n| 少一 |\n| 多一 | 二 | KEEP_EXTRA |\n\n后';
+  await page.goto('/');
+  await page.getByRole('button', { name: '源码模式', exact: true }).click();
+  await page.locator('.cm-content').first().click();
+  await page.keyboard.insertText(source);
+  await page.keyboard.press('Control+Home');
+  await page.getByRole('button', { name: '渲染模式', exact: true }).click();
+  await expect(page.locator('.tbl-table')).toHaveCount(0);
+  await page.locator('.cm-content').first().click();
+  await page.keyboard.press('Control+Home');
+  for (let i = 0; i < 4; i++) await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('End');
+  await page.keyboard.insertText('改');
+  await page.getByRole('button', { name: '源码模式', exact: true }).click();
+  await expect.poll(() => page.locator('.cm-content > .cm-line').allTextContents())
+    .toEqual(source.replace('| 少一 |', '| 少一 |改').split('\n'));
+});
+
+for (const [style, table] of [
+  ['双侧竖线', '| A | B |\n| --- | --- |\n| abc | 乙 |'],
+  ['无外侧竖线', 'A | B\n--- | ---\nabc | 乙'],
+  ['仅前竖线', '| A | B\n| --- | ---\n| abc | 乙'],
+  ['仅后竖线', 'A | B |\n--- | --- |\nabc | 乙 |'],
+] as const) for (const redoKey of ['Control+y', 'Control+Shift+Z']) {
+  test(`${style}单元格输入后 ${redoKey} 重做并继续输入，焦点和相邻单元格保持正确`, async ({ page }) => {
+    const source = `前\n\n${table}\n\n后`;
+    await page.goto('/');
+    await openTable(page, source);
+    const cells = page.locator('.tbl-table-body .tbl-cell-view');
+    await cells.first().click();
+    await expect(page.locator('.tbl-cell-editor .cm-content')).toBeFocused();
+    await page.keyboard.press('Home');
+    await page.keyboard.press('Shift+End');
+    await page.keyboard.insertText('X');
+    await page.keyboard.press('Control+z');
+    await expect(page.locator('.tbl-cell-editor .cm-content')).toHaveText('abc');
+    await page.keyboard.press(redoKey);
+    await expect(page.locator('.tbl-cell-editor .cm-content')).toHaveText('X');
+    await page.keyboard.insertText('Y');
+    await expect(cells).toHaveText(['XY', '乙']);
+  });
+}
+
+test('换到另一单元格后撤销，首次撤销还原正文而非只移动光标', async ({ page }) => {
+  const source = '前\n\n| A | B |\n| --- | --- |\n| abc | 乙 |\n\n后';
+  await page.goto('/');
+  await openTable(page, source);
+  await page.locator('.tbl-table-body .tbl-cell-view').first().click();
+  await expect(page.locator('.tbl-cell-editor .cm-content')).toBeFocused();
+  await page.keyboard.press('Home');
+  await page.keyboard.press('Shift+End');
+  await page.keyboard.insertText('X');
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Control+z');
+  await expect(page.locator('.tbl-cell-editor .cm-content')).toHaveText('abc');
+  await expect(page.locator('.tbl-table-body .tbl-cell-view')).toHaveText(['abc', '乙']);
 });

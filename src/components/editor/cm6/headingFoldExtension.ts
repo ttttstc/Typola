@@ -1,22 +1,9 @@
-// CM6 heading 折叠扩展 — 等价于 Vditor 时代的 applyHeadingFolds。
-//
-// 与 headingFoldService.ts 共享 foldKey(level, text, sectionIndex) 算法,
-// 这样切换 Vditor/CM6 时折叠集合可以无损迁移(同一篇文档同一组 heading
-// 文本 → 同一组 fold key;同名多次出现由 sectionIndex 区分)。
-//
-// 实现要点:
-// - StateField 存 foldedHeadings Set;toggleFoldEffect / setFoldedEffect 写入。
-// - ViewPlugin 用 lezer syntax tree 收集 ATXHeading 节点,计算每个 heading 的
-//   section 范围(到下一个同级/更高级 heading 之前),折叠时给范围内每行加
-//   `.typola-cm-line-folded` class(CSS 隐藏)。
-// - 每个 heading 行首注入 `FoldToggleWidget`,点击 dispatch toggleFoldEffect。
-// - ViewPlugin 的 update 在折叠变化时回调 onChange,让 React 把状态镜像到
-//   editorRef,确保 wheel zoom 等触发扩展重建时折叠能从 React state 恢复。
-
+// 目录、预览与折叠共用标题位置，同名标题按顺序区分。
+// 仅在视口内创建折叠按钮，折叠范围仍覆盖整节，避免滚动时漏出正文。
 import { StateEffect, StateField, Transaction, type EditorState, type Extension, type Range } from '@codemirror/state';
 import { Decoration, EditorView, ViewPlugin, type DecorationSet, type ViewUpdate, WidgetType } from '@codemirror/view';
-import { extractAtxHeadingText, foldKey, type FoldKey } from '../../../services/headingFoldService';
-import { analyzeMarkdownState } from '../../../services/markdownAnalysisService';
+import { foldKey, type FoldKey } from '../../../services/headingFoldService';
+import { BACKGROUND_ANALYSIS_LENGTH, type HeadingPosition, stateHeadings } from '../../../services/markdownAnalysisService';
 
 const FOLD_TOGGLE_CLASS = 'typola-heading-fold-toggle';
 const FOLDED_LINE_CLASS = 'typola-cm-line-folded';
@@ -46,21 +33,26 @@ type HeadingFoldOptions = {
   onChange?: (folded: ReadonlySet<FoldKey>) => void;
 };
 
-type HeadingInfo = { from: number; level: number; text: string; sectionIndex: number };
+export const resolveHeadings = StateEffect.define<readonly HeadingPosition[]>();
 
-function collectHeadings(state: EditorState): HeadingInfo[] {
-  return analyzeMarkdownState(state).headings.map((heading, sectionIndex) => ({
-    from: heading.from,
-    level: heading.level,
-    text: heading.text || extractAtxHeadingText(state.doc.sliceString(heading.from, heading.to)),
-    sectionIndex,
-  }));
+function initialHeadings(state: EditorState): readonly HeadingPosition[] {
+  return state.doc.length >= BACKGROUND_ANALYSIS_LENGTH ? [] : stateHeadings(state);
 }
 
-const headingsField = StateField.define<HeadingInfo[]>({
-  create: collectHeadings,
+// 大文档沿用同一份后台分析结果。输入期间只映射已有位置，避免同步重解析全文。
+export const headingsField = StateField.define<readonly HeadingPosition[]>({
+  create: initialHeadings,
   update(headings, transaction) {
-    return transaction.docChanged ? collectHeadings(transaction.state) : headings;
+    for (const effect of transaction.effects) {
+      if (effect.is(resolveHeadings)) return effect.value;
+    }
+    if (!transaction.docChanged) return headings;
+    if (transaction.newDoc.length < BACKGROUND_ANALYSIS_LENGTH) return stateHeadings(transaction.state);
+    return headings.flatMap(heading => {
+      const from = transaction.changes.mapPos(heading.from, 1);
+      const to = transaction.changes.mapPos(heading.to, -1);
+      return from < to ? [{ ...heading, from, to }] : [];
+    });
   },
 });
 
@@ -104,8 +96,8 @@ class FoldToggleWidget extends WidgetType {
 }
 
 function buildFoldDecorations(
-  state: EditorState,
-  headings: HeadingInfo[],
+  { state, viewport }: EditorView,
+  headings: readonly HeadingPosition[],
   folded: ReadonlySet<FoldKey>,
 ): DecorationSet {
   if (headings.length === 0) return Decoration.none;
@@ -114,10 +106,14 @@ function buildFoldDecorations(
 
   for (let i = 0; i < headings.length; i++) {
     const h = headings[i];
-    const key = foldKey(h.level, h.text, h.sectionIndex);
-    const isFolded = folded.has(key);
-    ranges.push(Decoration.widget({
-      widget: new FoldToggleWidget(h.level, h.sectionIndex, h.text, isFolded),
+    const visible = h.from >= viewport.from && h.from <= viewport.to;
+    if (!visible && !folded.size) {
+      if (h.from > viewport.to) break;
+      continue;
+    }
+    const isFolded = folded.size > 0 && folded.has(foldKey(h.level, h.text, i));
+    if (visible) ranges.push(Decoration.widget({
+      widget: new FoldToggleWidget(h.level, i, h.text, isFolded),
       side: -1,
     }).range(h.from, h.from));
 
@@ -147,7 +143,7 @@ function makeFoldPlugin(onChange?: (folded: ReadonlySet<FoldKey>) => void) {
       decorations: DecorationSet;
       constructor(view: EditorView) {
         this.decorations = buildFoldDecorations(
-          view.state,
+          view,
           view.state.field(headingsField),
           view.state.field(foldedField),
         );
@@ -156,9 +152,10 @@ function makeFoldPlugin(onChange?: (folded: ReadonlySet<FoldKey>) => void) {
         const foldedChanged = update.transactions.some((tr) =>
           tr.effects.some((e) => e.is(toggleFoldEffect) || e.is(setFoldedEffect)),
         );
-        if (update.docChanged || foldedChanged) {
+        if (update.docChanged || update.viewportChanged || foldedChanged
+          || update.startState.field(headingsField, false) !== update.state.field(headingsField)) {
           this.decorations = buildFoldDecorations(
-            update.state,
+            update.view,
             update.state.field(headingsField),
             update.state.field(foldedField),
           );

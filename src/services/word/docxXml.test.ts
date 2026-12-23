@@ -52,6 +52,24 @@ function allXmlAttrs(xml: string, tag: string, attr: string): string[] {
 }
 
 describe('markdownToDocx XML output', () => {
+  it('仅同类且足够长的围栏能闭合代码块，代码中的短围栏和跨行注释原样保留', async () => {
+    const markdown = [
+      '~~~~js',
+      '~~~',
+      '```',
+      '<!-- example',
+      ' -->',
+      '~~~~~',
+      '正文结束',
+    ].join('\r\n');
+    const xml = await readDocumentXml(markdown);
+    expect(xml).not.toContain('~~~~');
+    expect(xml).toContain('~~~');
+    expect(xml).toContain('```');
+    expect(xml).toContain('&lt;!-- example');
+    expect(xml).toContain('正文结束');
+  });
+
   it('preserves key merge and header nodes for merged HTML tables', async () => {
     const markdown = [
       '# 项目资料清单',

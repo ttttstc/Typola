@@ -1,7 +1,8 @@
-import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import CodeMirror, { ExternalChange } from '@uiw/react-codemirror';
 import { EditorView, type ViewUpdate } from '@codemirror/view';
-import type { Extension } from '@codemirror/state';
+import { Transaction, type EditorSelection, type Extension } from '@codemirror/state';
+import { historyField } from '@codemirror/commands';
 import { useSettings } from '../hooks/useSettings';
 import { updateSettings } from '../services/settingsService';
 import type { TypolaEditorKernel } from '../types/editorCore';
@@ -72,7 +73,17 @@ function remapSelectionAcrossDocReplacement(
   return { anchor: mapPos(oldAnchor), head: mapPos(oldHead) };
 }
 
+export type EditorSessions = Map<string, {
+  source: string;
+  history: unknown;
+  selection: EditorSelection;
+  scrollTop: number;
+  scrollLeft: number;
+}>;
+
 type EditorPaneProps = {
+  documentId?: string;
+  sessions?: EditorSessions;
   source: string;
   onChange: (value: string, origin?: 'table-format') => void;
   extraExtensions?: Extension[];
@@ -94,6 +105,26 @@ export const EditorPane = forwardRef<TypolaEditorKernel, EditorPaneProps>(functi
   const { source, onChange, extraExtensions, headingScrollRequest, onScrollRatio, filePath, onAIAction, onRequestImageInsert, onEditorReady, lineNumberMode = 'source' } = props;
   const settings = useSettings();
   const editorViewRef = useRef<EditorView | null>(null);
+  const { documentId, sessions } = props;
+  const [initialSession] = useState(() => {
+    const saved = documentId ? sessions?.get(documentId) : undefined;
+    return saved?.source === source ? saved : undefined;
+  });
+  useLayoutEffect(() => {
+    if (!documentId || !sessions) return;
+    sessions.delete(documentId);
+    return () => {
+      const view = editorViewRef.current;
+      if (!view) return;
+      sessions.set(documentId, {
+        source: view.state.doc.toString(),
+        history: view.state.field(historyField),
+        selection: view.state.selection,
+        scrollTop: view.scrollDOM.scrollTop,
+        scrollLeft: view.scrollDOM.scrollLeft,
+      });
+    };
+  }, [documentId, sessions]);
   const editorListenersCleanupRef = useRef<(() => void) | null>(null);
   const sourceRef = useRef(source);
   const headingScrollRequestRef = useRef(headingScrollRequest);
@@ -161,9 +192,10 @@ export const EditorPane = forwardRef<TypolaEditorKernel, EditorPaneProps>(functi
   useEffect(() => {
     const view = editorViewRef.current;
     if (!view) return;
-    const currentDoc = view.state.doc.toString();
     const prevPath = lastFilePathRef.current;
-    const isDocSwitch = filePath !== prevPath;
+    const isDocSwitch = !documentId && filePath !== prevPath;
+    if (!isDocSwitch && source === lastSyncedSourceRef.current) return;
+    const currentDoc = view.state.doc.toString();
     // 提前返回必须同时满足"正文未变"与"路径未变":A/B 两文件内容完全一致时
     // 仅凭 source 相等就返回,会把 lastFilePath 静默改成 B 却丢掉 A 的选区/滚动、
     // 也不恢复 B 的历史状态;path 先更新、异步 source 后到时分阶段更新同理。
@@ -206,14 +238,14 @@ export const EditorPane = forwardRef<TypolaEditorKernel, EditorPaneProps>(functi
     // 上层 handleContentChange 无法区分来源而误算 dirty/误 bump revision,造成
     // 「打开或点击正文就显示已修改」。上层 file 状态是外部内容的权威源,无需 onChange
     // 回写;AI 改稿(commitAIReplacement)保持无标记,需要正常走 dirty 标记。
-    view.dispatch({ changes, selection: { anchor, head }, annotations: [ExternalChange.of(true)] });
+    view.dispatch({ changes, selection: { anchor, head }, annotations: [ExternalChange.of(true), Transaction.addToHistory.of(false)] });
     if (savedScroll !== null) {
       const scrollTop = savedScroll;
       window.requestAnimationFrame(() => { view.scrollDOM.scrollTop = scrollTop; });
     }
     lastSyncedSourceRef.current = source;
     lastFilePathRef.current = filePath;
-  }, [source, filePath]);
+  }, [source, filePath, documentId]);
   useEffect(() => {
     filePathRef.current = filePath;
     floatingBarHiddenDocsRef.current.clear();
@@ -501,6 +533,7 @@ export const EditorPane = forwardRef<TypolaEditorKernel, EditorPaneProps>(functi
       tabSize: settings.editorTabSize,
       wordWrap: settings.editorWordWrap,
       extraExtensions: [
+        ...(initialSession ? [historyField.init(() => initialSession.history)] : []),
         ...(extraExtensions ?? []),
         ...(settings.editorLineNumbers && lineNumberMode === 'blocks' ? [sourceLineNumberGutter()] : []),
       ],
@@ -519,7 +552,7 @@ export const EditorPane = forwardRef<TypolaEditorKernel, EditorPaneProps>(functi
         return true;
       },
     });
-  }, [editorFontFamily, extraExtensions, lineNumberMode, settings.editorFontSize, settings.editorTabSize, settings.editorWordWrap, settings.editorFormatPainterEnabled, settings.editorLineNumbers]);
+  }, [editorFontFamily, extraExtensions, initialSession, lineNumberMode, settings.editorFontSize, settings.editorTabSize, settings.editorWordWrap, settings.editorFormatPainterEnabled, settings.editorLineNumbers]);
 
   const applyHeadingScrollRequest = useCallback((editor: EditorView, request?: SourceHeadingScrollRequest) => {
     if (!request) return;
@@ -560,11 +593,20 @@ export const EditorPane = forwardRef<TypolaEditorKernel, EditorPaneProps>(functi
 
   const handleCreateEditor = useCallback((view: EditorView) => {
     editorViewRef.current = view;
+    if (initialSession) {
+      view.requestMeasure({
+        read: () => initialSession,
+        write: ({ scrollTop, scrollLeft }) => {
+          view.scrollDOM.scrollTop = scrollTop;
+          view.scrollDOM.scrollLeft = scrollLeft;
+        },
+      });
+    }
     editorListenersCleanupRef.current?.();
     editorListenersCleanupRef.current = attachEditorListeners(view);
     applyHeadingScrollRequest(view, headingScrollRequestRef.current);
     onEditorReady?.(view);
-  }, [applyHeadingScrollRequest, attachEditorListeners, onEditorReady]);
+  }, [applyHeadingScrollRequest, attachEditorListeners, initialSession, onEditorReady]);
 
   useEffect(() => () => {
     editorListenersCleanupRef.current?.();
@@ -783,6 +825,7 @@ export const EditorPane = forwardRef<TypolaEditorKernel, EditorPaneProps>(functi
   return (
     <div className="editor-pane" style={editorFontStyle} onContextMenu={handleContextMenu} onPaste={handlePaste}>
       <CodeMirror
+        selection={initialSession?.selection}
         value={lastSyncedSourceRef.current}
         height="100%"
         extensions={extensions}

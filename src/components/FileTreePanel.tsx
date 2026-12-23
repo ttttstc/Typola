@@ -10,6 +10,7 @@ import {
   NotebookText,
 } from 'lucide-react';
 import { memo, useEffect, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { createPortal } from 'react-dom';
 import {
   listWorkspaceEntries,
   pickWorkspaceDirectory,
@@ -213,7 +214,7 @@ function TreeNodeInner({
         )}
         <span className="file-tree-name">{dirtyPaths.has(entry.path) ? `*${entry.name}` : entry.name}</span>
       </button>
-      {menu && (
+      {menu && createPortal(
         <div
           ref={menuRef}
           className="file-tree-context-menu"
@@ -251,7 +252,8 @@ function TreeNodeInner({
           <button type="button" role="menuitem" onClick={() => { void copyPath(); }}>
             {copyFeedback === 'copied' ? '已复制' : copyFeedback === 'failed' ? '复制失败' : '复制路径'}
           </button>
-        </div>
+        </div>,
+        document.body,
       )}
       {childrenMounted && (
         <div

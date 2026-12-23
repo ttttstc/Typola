@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
-import { EditorState, type Extension } from '@codemirror/state';
+import { EditorState, Transaction, type Extension } from '@codemirror/state';
+import { history, redo, undo } from '@codemirror/commands';
 import { EditorView } from '@codemirror/view';
 import { markdown, markdownLanguage } from '@codemirror/lang-markdown';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -21,6 +22,106 @@ afterEach(() => {
 });
 
 describe('applyCm6Format', () => {
+  it('插入链接时保留正向与反向选区', () => {
+    for (const [anchor, head] of [[1, 4], [4, 1]]) {
+      const { view } = createView('首abc尾', anchor, head);
+      applyCm6Format(view, { type: 'link' });
+      expect(view.state.doc.toString()).toBe('首[abc](https://)尾');
+      expect(view.state.selection.main).toMatchObject({ anchor: anchor + 1, head: head + 1 });
+      view.dispatch(view.state.replaceSelection('X'));
+      expect(view.state.doc.toString()).toBe('首[X](https://)尾');
+      view.destroy();
+    }
+  });
+
+  it('链接内输入撤销重做后继续输入不会替换整个链接', () => {
+    const { view } = createView('首abc尾', 1, 4, [history()]);
+    applyCm6Format(view, { type: 'link' });
+    view.dispatch({ ...view.state.replaceSelection('X'), annotations: Transaction.userEvent.of('input.type') });
+    expect(undo(view)).toBe(true);
+    expect(redo(view)).toBe(true);
+    view.dispatch({ ...view.state.replaceSelection('Y'), annotations: Transaction.userEvent.of('input.type') });
+    expect(view.state.doc.toString()).toBe('首[Y](https://)尾');
+    view.destroy();
+  });
+
+  it('加粗后输入撤销重做，再输入只替换选中的正文', () => {
+    const { view } = createView('首abc尾', 1, 4, [history()]);
+    applyCm6Format(view, { type: 'bold' });
+    view.dispatch({ ...view.state.replaceSelection('X'), annotations: Transaction.userEvent.of('input.type') });
+    expect(undo(view)).toBe(true);
+    expect(redo(view)).toBe(true);
+    view.dispatch({ ...view.state.replaceSelection('Y'), annotations: Transaction.userEvent.of('input.type') });
+    expect(view.state.doc.toString()).toBe('首**Y**尾');
+    view.destroy();
+  });
+
+  it('切换任务时保留缩进和已勾选状态，不叠加列表标记', () => {
+    const { view } = createView('  - [X] 完成\n1. 待办');
+    applyCm6Format(view, { type: 'task' });
+    expect(view.state.doc.toString()).toBe('  - [X] 完成\n- [ ] 待办');
+    applyCm6Format(view, { type: 'task' });
+    expect(view.state.doc.toString()).toBe('  完成\n待办');
+    view.destroy();
+  });
+
+  it('反向包裹含围栏的代码后继续输入只替换原文', () => {
+    const { view } = createView('前\n```\n后', 5, 2);
+    applyCm6Format(view, { type: 'codeblock' });
+    const { anchor, head } = view.state.selection.main;
+    expect(anchor - head).toBe(3);
+    view.dispatch(view.state.replaceSelection('修改'));
+    expect(view.state.doc.toString()).toBe('前\n\n````\n修改\n````\n\n后');
+    view.destroy();
+  });
+
+  it.each([
+    [{ type: 'heading', level: 1 }, '# '],
+    [{ type: 'heading-up' }, '## '],
+    [{ type: 'ul' }, '- '],
+    [{ type: 'ol' }, '1. '],
+    [{ type: 'quote-up' }, '> '],
+  ] as const)('选区止于下一行开头时只格式化选中行 %o', (action, prefix) => {
+    for (const [anchor, head] of [[0, 3], [3, 0]]) {
+      const { view } = createView('一号\n二号\n三号', anchor, head);
+      applyCm6Format(view, action);
+      expect(view.state.doc.toString()).toBe(prefix + '一号\n二号\n三号');
+      expect(view.state.selection.main.to).toBe(prefix.length + 3);
+      view.destroy();
+    }
+  });
+
+  it('不拆开光标两侧独立的粗体，不把粗体当作斜体', () => {
+    const { view } = createView('**甲** 中间 **乙**', 7, 7);
+    applyCm6Format(view, { type: 'bold' });
+    expect(view.state.doc.toString()).toBe('**甲** 中**加粗文本**间 **乙**');
+    view.dispatch({ selection: { anchor: 2 } });
+    applyCm6Format(view, { type: 'italic' });
+    expect(view.state.doc.toString()).toMatch(/^\*\*\*斜体文本\*甲\*\*/u);
+    view.destroy();
+  });
+
+  it('反向选区切换加粗和插入公式块保持方向', () => {
+    const { view } = createView('首abc尾', 4, 1);
+    applyCm6Format(view, { type: 'bold' });
+    expect(view.state.selection.main).toMatchObject({ anchor: 6, head: 3 });
+    applyCm6Format(view, { type: 'bold' });
+    expect(view.state.selection.main).toMatchObject({ anchor: 4, head: 1 });
+    applyCm6Format(view, { type: 'math-block' });
+    expect(view.state.doc.toString()).toBe('首\n$$\nabc\n$$\n尾');
+    expect(view.state.selection.main).toMatchObject({ anchor: 8, head: 5 });
+    view.destroy();
+  });
+
+  it('调整引用层级后保持正文中的光标位置', () => {
+    const { view } = createView('正文内容', 2, 2);
+    applyCm6Format(view, { type: 'quote-up' });
+    expect(view.state.selection.main.head).toBe(4);
+    applyCm6Format(view, { type: 'quote-down' });
+    expect(view.state.selection.main.head).toBe(2);
+    view.destroy();
+  });
+
   it.each([
     ['bold', '**', '**'],
     ['italic', '*', '*'],

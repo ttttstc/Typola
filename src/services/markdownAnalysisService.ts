@@ -1,5 +1,6 @@
 import { GFM, parser } from '@lezer/markdown';
 
+export const BACKGROUND_ANALYSIS_LENGTH = 64 * 1024;
 export const MARKDOWN_ANALYSIS_VERSION = 1;
 
 export type MarkdownRange = {
@@ -85,12 +86,12 @@ export type MarkdownAnalysisResult = {
   frontmatter: MarkdownRange | null;
 };
 
-const markdownParser = parser.configure(GFM);
+export const markdownParser = parser.configure(GFM);
 const cache = new Map<string, { source: string; result: MarkdownAnalysisResult }>();
 const CACHE_LIMIT = 24;
-// 同一 EditorState 在一次事务后会被多个 CM6 扩展(headingFold/previewSync/mathPreview)
-// 各自分析一次;按 state 缓存物化结果,同一按键只做一次 doc.toString()+分析。
-const stateCache = new WeakMap<object, { docLength: number; source: string; result: MarkdownAnalysisResult }>();
+type TextState = { doc: { length: number; toString(): string } };
+type DocumentEntry = { source: string; result?: MarkdownAnalysisResult; headings?: readonly HeadingPosition[] };
+const stateCache = new WeakMap<object, DocumentEntry>();
 const taskPattern = /^(\s*)(?:[-*+]|\d+[.)])\s+\[([ xX])\]\s+(.*)$/u;
 const linkPattern = /(!?)\[([^\]\n]*)\]\(([^\s)]+)(?:\s+["']([^"']*)["'])?\)/gu;
 // setext 标题的文本行必须是裸段落(CommonMark §4.3):列表项、引用、ATX、围栏、
@@ -110,61 +111,78 @@ export function analyzeMarkdown(source: string): MarkdownAnalysisResult {
     cache.set(sourceHash, cached);
     return cached.result;
   }
-  const result = analyzeMarkdownUncached(source);
+  const result = analyzeMarkdownUncached(source, sourceHash);
   remember(source, result);
   return result;
 }
 
-/** CM6 扩展用:按 EditorState 缓存,同一事务后的多次调用共享一次
- *  doc.toString() 物化与一次全文分析(还省掉 hashSource 的 O(n) 字符串 hash,
- *  因为 docLength + state 身份即足够判缓存命中)。 */
-export function analyzeMarkdownState(state: { doc: { length: number; toString(): string } } & object): MarkdownAnalysisResult {
-  const docLength = state.doc.length;
-  const cached = stateCache.get(state);
-  if (cached && cached.docLength === docLength) return cached.result;
-  const source = state.doc.toString();
-  const result = analyzeMarkdown(source);
-  stateCache.set(state, { docLength, source, result });
-  return result;
+function documentEntry({ doc }: TextState): DocumentEntry {
+  let entry = stateCache.get(doc);
+  if (!entry || entry.source.length !== doc.length) {
+    entry = { source: doc.toString() };
+    stateCache.set(doc, entry);
+  }
+  return entry;
 }
 
-/** CM6 扩展用:与 analyzeMarkdownState 同源的物化字符串(避免各扩展重复 toString)。 */
-export function materializeDocSource(state: { doc: { length: number; toString(): string } } & object): string {
-  const docLength = state.doc.length;
-  const cached = stateCache.get(state);
-  if (cached && cached.docLength === docLength) return cached.source;
-  const source = state.doc.toString();
-  const result = analyzeMarkdown(source);
-  stateCache.set(state, { docLength, source, result });
-  return source;
+export function analyzeMarkdownState(state: TextState): MarkdownAnalysisResult {
+  const entry = documentEntry(state);
+  return entry.result ??= analyzeMarkdown(entry.source);
 }
 
-function analyzeMarkdownUncached(source: string): MarkdownAnalysisResult {
-  const sourceHash = hashSource(source);
+export function materializeDocSource(state: TextState): string {
+  return documentEntry(state).source;
+}
+
+export type HeadingPosition = Pick<MarkdownHeading, 'from' | 'to' | 'level' | 'text'>;
+
+export function navigationHeadings(source: string): readonly HeadingPosition[] {
+  if (/\r|^[ \t]*(?:[>`~<]|[=-]+[ \t]*$|(?:[-*+]|\d+[.)])\s+#+)|^[ \t]+#|^\uFEFF---/mu.test(source)) return analyzeMarkdown(source).headings;
+  const headings: HeadingPosition[] = [];
+  for (const match of source.matchAll(/^(#{1,6})(?:[ \t]+([^\r\n]*))?$/gmu)) {
+    const text = headingText(match[2] ?? '');
+    if (text) headings.push({ from: match.index, to: match.index + match[0].length, level: match[1].length, text });
+  }
+  return headings;
+}
+
+export function stateHeadings(state: TextState): readonly HeadingPosition[] {
+  const entry = documentEntry(state);
+  return entry.headings ??= navigationHeadings(entry.source);
+}
+
+function headingText(raw: string): string {
+  return raw.replace(/[ \t]+#+[ \t]*$/u, '').trim().normalize('NFC');
+}
+
+type Lines = ReturnType<typeof linesOf>;
+
+function analyzeMarkdownUncached(source: string, sourceHash: string): MarkdownAnalysisResult {
+  const lines = linesOf(source);
   const nodes = collectTreeNodes(source);
   const frontmatter = detectFrontmatter(source);
   const codeBlocks = nodes
     .filter((node) => node.name === 'FencedCode')
-    .map((node) => codeBlockFromRange(source, node.from, node.to));
+    .map((node) => codeBlockFromRange(source, lines, node.from, node.to));
   const parsedHeadings = nodes
-    .map((node, index) => headingFromNode(source, node.name, node.from, node.to, index))
+    .map((node, index) => headingFromNode(source, lines, node.name, node.from, node.to, index))
     .filter((heading): heading is MarkdownHeading => heading !== null);
-  const headings = mergeHeadings(source, parsedHeadings).filter((heading) => !frontmatter || heading.from >= frontmatter.to);
+  const headings = mergeHeadings(lines, parsedHeadings).filter((heading) => !frontmatter || heading.from >= frontmatter.to);
   const tables = nodes
     .filter((node) => node.name === 'Table')
-    .map((node) => rangeAt(source, node.from, node.to));
-  const htmlBlocks = collectHtmlBlocks(source);
-  const fencedRanges = [...codeBlocks, ...htmlBlocks, ...(frontmatter ? [frontmatter] : [])];
+    .map((node) => rangeAt(lines, node.from, node.to));
+  const htmlBlocks = collectHtmlBlocks(source, lines);
+  const fencedRanges = mergeRanges([...codeBlocks, ...htmlBlocks, ...(frontmatter ? [frontmatter] : [])]);
   const result: MarkdownAnalysisResult = {
     version: MARKDOWN_ANALYSIS_VERSION,
     sourceHash,
     headings,
-    foldSections: foldSectionsFromHeadings(source, headings),
-    tasks: collectTasks(source, fencedRanges),
-    links: collectLinks(source, fencedRanges),
-    images: collectImages(source, fencedRanges),
+    foldSections: foldSectionsFromHeadings(source, lines, headings),
+    tasks: collectTasks(lines, fencedRanges),
+    links: collectLinks(source, lines, fencedRanges),
+    images: collectImages(source, lines, fencedRanges),
     codeBlocks,
-    mathBlocks: collectMathBlocks(source, fencedRanges, codeBlocks),
+    mathBlocks: collectMathBlocks(lines, fencedRanges, codeBlocks),
     mermaidBlocks: codeBlocks.filter((block) => block.language === 'mermaid'),
     tables,
     htmlBlocks,
@@ -172,14 +190,13 @@ function analyzeMarkdownUncached(source: string): MarkdownAnalysisResult {
     diagnostics: [],
     frontmatter,
   };
-  result.sourceHash = sourceHash;
   return result;
 }
 
-function collectHtmlBlocks(source: string): MarkdownHtmlBlock[] {
+function collectHtmlBlocks(source: string, lines: Lines): MarkdownHtmlBlock[] {
   const blocks: MarkdownHtmlBlock[] = [];
   for (const match of source.matchAll(/<(details|div|table|figure|blockquote)\b[^>]*>[\s\S]*?<\/\1>/giu)) {
-    const from = match.index ?? 0; blocks.push(rangeAt(source, from, from + match[0].length));
+    const from = match.index ?? 0; blocks.push(rangeAt(lines, from, from + match[0].length));
   }
   return blocks;
 }
@@ -187,23 +204,13 @@ function collectHtmlBlocks(source: string): MarkdownHtmlBlock[] {
 /** Only a first-document YAML fence counts as frontmatter. */
 export function detectFrontmatter(source: string): MarkdownRange | null {
   const match = source.match(/^(?:\uFEFF)?---\r?\n[\s\S]*?\r?\n---(?=\r?\n|$)/u);
-  return match ? rangeAt(source, 0, match[0].length) : null;
+  return match ? rangeAt(linesOf(match[0]), 0, match[0].length) : null;
 }
 
 export function stripFrontmatter(source: string): string {
   const frontmatter = detectFrontmatter(source);
   if (!frontmatter) return source;
   return source.slice(frontmatter.to).replace(/^\r?\n/u, '');
-}
-
-/** Debounced adapter for React/worker callers. Results remain source-hash cached. */
-export function scheduleMarkdownAnalysis(
-  source: string,
-  onResult: (result: MarkdownAnalysisResult) => void,
-  delay = 160,
-): () => void {
-  const timer = window.setTimeout(() => onResult(analyzeMarkdown(source)), delay);
-  return () => window.clearTimeout(timer);
 }
 
 export function clearMarkdownAnalysisCache(): void {
@@ -217,23 +224,26 @@ function collectTreeNodes(source: string): TreeNode[] {
   const cursor = markdownParser.parse(source).cursor();
   const nodes: TreeNode[] = [];
   do {
-    nodes.push({ name: cursor.type.name, from: cursor.from, to: cursor.to });
+    const name = cursor.type.name;
+    if (name === 'FencedCode' || name === 'Table' || name.startsWith('ATXHeading') || name.startsWith('SetextHeading')) {
+      nodes.push({ name, from: cursor.from, to: cursor.to });
+    }
   } while (cursor.next());
   return nodes;
 }
 
-function headingFromNode(source: string, name: string, from: number, to: number, index: number): MarkdownHeading | null {
+function headingFromNode(source: string, lines: Lines, name: string, from: number, to: number, index: number): MarkdownHeading | null {
   const raw = source.slice(from, to);
   const atx = name.match(/^ATXHeading([1-6])$/u);
   const setext = name.match(/^SetextHeading([12])$/u);
   if (!atx && !setext) return null;
   const level = Number((atx ?? setext)![1]);
   const text = atx
-    ? (raw.match(/^(#{1,6})(?:[ \t]+|$)(.*)$/u)?.[2] ?? '').replace(/[ \t]+#+[ \t]*$/u, '').trim().normalize('NFC')
+    ? headingText(raw.match(/^(#{1,6})(?:[ \t]+|$)(.*)$/u)?.[2] ?? '')
     : (raw.split(/\r?\n/u)[0] ?? '').trim().normalize('NFC');
   if (!text) return null;
   return {
-    ...rangeAt(source, from, to),
+    ...rangeAt(lines, from, to),
     id: `heading-${index}`,
     level,
     text,
@@ -241,7 +251,7 @@ function headingFromNode(source: string, name: string, from: number, to: number,
   };
 }
 
-function codeBlockFromRange(source: string, from: number, to: number): MarkdownCodeBlock {
+function codeBlockFromRange(source: string, lines: Lines, from: number, to: number): MarkdownCodeBlock {
   const raw = source.slice(from, to);
   const firstLineEnd = raw.indexOf('\n');
   const opener = firstLineEnd < 0 ? raw : raw.slice(0, firstLineEnd);
@@ -250,28 +260,33 @@ function codeBlockFromRange(source: string, from: number, to: number): MarkdownC
   const closingStart = raw.lastIndexOf('\n');
   const lastLine = closingStart < 0 ? raw : raw.slice(closingStart + 1);
   const contentTo = /^ {0,3}(?:`{3,}|~{3,})\s*$/u.test(lastLine) ? from + closingStart : to;
-  return { ...rangeAt(source, from, to), language, contentFrom, contentTo };
+  return { ...rangeAt(lines, from, to), language, contentFrom, contentTo };
 }
 
-function foldSectionsFromHeadings(source: string, headings: MarkdownHeading[]): MarkdownFoldSection[] {
-  return headings.map((heading, index) => {
-    const next = headings.slice(index + 1).find((candidate) => candidate.level <= heading.level);
-    return {
-      ...rangeAt(source, heading.from, next?.from ?? source.length),
+function foldSectionsFromHeadings(source: string, lines: Lines, headings: MarkdownHeading[]): MarkdownFoldSection[] {
+  const sections = new Array<MarkdownFoldSection>(headings.length);
+  const stack: MarkdownHeading[] = [];
+  for (let i = headings.length - 1; i >= 0; i--) {
+    const heading = headings[i];
+    while (stack.length && stack[stack.length - 1].level > heading.level) stack.pop();
+    sections[i] = {
+      ...rangeAt(lines, heading.from, stack.at(-1)?.from ?? source.length),
       headingId: heading.id,
       level: heading.level,
       title: heading.text,
     };
-  });
+    stack.push(heading);
+  }
+  return sections;
 }
 
-function collectTasks(source: string, fencedRanges: MarkdownRange[]): MarkdownTask[] {
-  return linesOf(source).flatMap(({ from, to, text }) => {
+function collectTasks(lines: Lines, fencedRanges: MarkdownRange[]): MarkdownTask[] {
+  return lines.flatMap(({ from, to, text }) => {
     if (withinRanges(from, fencedRanges)) return [];
     const match = text.match(taskPattern);
     if (!match) return [];
     return [{
-      ...rangeAt(source, from, to),
+      ...rangeAt(lines, from, to),
       checked: match[2].toLowerCase() === 'x',
       text: match[3],
       depth: Math.floor(match[1].replace(/\t/gu, '  ').length / 2),
@@ -279,12 +294,12 @@ function collectTasks(source: string, fencedRanges: MarkdownRange[]): MarkdownTa
   });
 }
 
-function collectLinks(source: string, fencedRanges: MarkdownRange[]): MarkdownLink[] {
-  return collectLinkEntries(source, fencedRanges, false) as MarkdownLink[];
+function collectLinks(source: string, lines: Lines, fencedRanges: MarkdownRange[]): MarkdownLink[] {
+  return collectLinkEntries(source, lines, fencedRanges, false) as MarkdownLink[];
 }
 
-function collectImages(source: string, fencedRanges: MarkdownRange[]): MarkdownImage[] {
-  const images = collectLinkEntries(source, fencedRanges, true) as MarkdownImage[];
+function collectImages(source: string, lines: Lines, fencedRanges: MarkdownRange[]): MarkdownImage[] {
+  const images = collectLinkEntries(source, lines, fencedRanges, true) as MarkdownImage[];
   const htmlPattern = /<img\s+([^>]*?)>/giu;
   for (const match of source.matchAll(htmlPattern)) {
     const from = match.index ?? 0;
@@ -292,33 +307,33 @@ function collectImages(source: string, fencedRanges: MarkdownRange[]): MarkdownI
     const attrs = match[1];
     const attr = (name: string) => new RegExp(`${name}=["']([^"']*)["']`, 'iu').exec(attrs)?.[1] ?? '';
     const url = attr('src'); if (!url) continue;
-    images.push({ ...rangeAt(source, from, from + match[0].length), url, alt: attr('alt'), ...(attr('title') ? { title: attr('title') } : {}), ...(attr('width') ? { width: attr('width') } : {}) });
+    images.push({ ...rangeAt(lines, from, from + match[0].length), url, alt: attr('alt'), ...(attr('title') ? { title: attr('title') } : {}), ...(attr('width') ? { width: attr('width') } : {}) });
   }
   return images.sort((a, b) => a.from - b.from);
 }
 
-function collectLinkEntries(source: string, fencedRanges: MarkdownRange[], images: boolean): Array<MarkdownLink | MarkdownImage> {
+function collectLinkEntries(source: string, lines: Lines, fencedRanges: MarkdownRange[], images: boolean): Array<MarkdownLink | MarkdownImage> {
   const found: Array<MarkdownLink | MarkdownImage> = [];
   for (const match of source.matchAll(linkPattern)) {
     const from = match.index ?? 0;
     if (withinRanges(from, fencedRanges) || (images ? match[1] !== '!' : match[1] === '!')) continue;
-    const range = rangeAt(source, from, from + match[0].length);
+    const range = rangeAt(lines, from, from + match[0].length);
     if (images) found.push({ ...range, alt: match[2], url: match[3], ...(match[4] ? { title: match[4] } : {}) });
     else found.push({ ...range, label: match[2], url: match[3], ...(match[4] ? { title: match[4] } : {}) });
   }
   return found;
 }
 
-function collectMathBlocks(source: string, fencedRanges: MarkdownRange[], codeBlocks: MarkdownCodeBlock[]): MarkdownMathBlock[] {
+function collectMathBlocks(lines: Lines, fencedRanges: MarkdownRange[], codeBlocks: MarkdownCodeBlock[]): MarkdownMathBlock[] {
   const blocks = codeBlocks
     .filter((block) => block.language === 'math' || block.language === 'katex')
-    .map((block) => ({ ...rangeAt(source, block.from, block.to), contentFrom: block.contentFrom, contentTo: block.contentTo }));
+    .map((block) => ({ ...rangeAt(lines, block.from, block.to), contentFrom: block.contentFrom, contentTo: block.contentTo }));
   let open: number | null = null;
-  for (const line of linesOf(source)) {
+  for (const line of lines) {
     if (withinRanges(line.from, fencedRanges) || line.text.trim() !== '$$') continue;
     if (open === null) open = line.from;
     else {
-      blocks.push({ ...rangeAt(source, open, line.to), contentFrom: open + 3, contentTo: line.from });
+      blocks.push({ ...rangeAt(lines, open, line.to), contentFrom: open + 3, contentTo: line.from });
       open = null;
     }
   }
@@ -326,9 +341,14 @@ function collectMathBlocks(source: string, fencedRanges: MarkdownRange[], codeBl
 }
 
 function calculateStats(source: string, fencedRanges: MarkdownRange[]): MarkdownDocumentStats {
-  let plain = source;
-  for (const range of [...fencedRanges].reverse()) plain = `${plain.slice(0, range.from)} ${plain.slice(range.to)}`;
-  plain = plain
+  const parts: string[] = [];
+  let start = 0;
+  for (const range of fencedRanges) {
+    parts.push(source.slice(start, range.from));
+    start = range.to;
+  }
+  parts.push(source.slice(start));
+  const plain = parts.join(' ')
     .replace(/`[^`]*`/gu, ' ')
     .replace(/!\[[^\]]*\]\([^)]*\)/gu, ' ')
     .replace(/\[([^\]]+)\]\([^)]*\)/gu, '$1')
@@ -362,14 +382,23 @@ function calculateStats(source: string, fencedRanges: MarkdownRange[]): Markdown
   };
 }
 
-function rangeAt(source: string, from: number, to: number): MarkdownRange {
-  return { from, to, lineFrom: lineAt(source, from), lineTo: lineAt(source, Math.max(from, to - 1)) };
+function rangeOnly({ from, to, lineFrom, lineTo }: MarkdownRange): MarkdownRange {
+  return { from, to, lineFrom, lineTo };
 }
 
-function lineAt(source: string, offset: number): number {
-  let line = 1;
-  for (let index = 0; index < Math.min(offset, source.length); index++) if (source.charCodeAt(index) === 10) line++;
-  return line;
+function rangeAt(lines: Lines, from: number, to: number): MarkdownRange {
+  return { from, to, lineFrom: lineAt(lines, from), lineTo: lineAt(lines, Math.max(from, to - 1)) };
+}
+
+function lineAt(lines: Lines, offset: number): number {
+  let low = 0;
+  let high = lines.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (lines[mid].from <= offset) low = mid + 1;
+    else high = mid;
+  }
+  return low;
 }
 
 function linesOf(source: string): Array<{ from: number; to: number; text: string }> {
@@ -382,8 +411,28 @@ function linesOf(source: string): Array<{ from: number; to: number; text: string
   return lines;
 }
 
+function mergeRanges(ranges: MarkdownRange[]): MarkdownRange[] {
+  const result: MarkdownRange[] = [];
+  for (const range of ranges.sort((a, b) => a.from - b.from)) {
+    const last = result.at(-1);
+    if (!last || last.to < range.from) result.push(rangeOnly(range));
+    else if (last.to < range.to) {
+      last.to = range.to;
+      last.lineTo = range.lineTo;
+    }
+  }
+  return result;
+}
+
 function withinRanges(offset: number, ranges: MarkdownRange[]): boolean {
-  return ranges.some((range) => offset >= range.from && offset < range.to);
+  let low = 0;
+  let high = ranges.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (ranges[mid].to <= offset) low = mid + 1;
+    else high = mid;
+  }
+  return low < ranges.length && ranges[low].from <= offset;
 }
 
 function slugify(text: string): string {
@@ -425,9 +474,8 @@ export function findMarkdownTaskAt(source: string, offset: number): MarkdownTask
   return analysis.tasks.find((task) => offset >= task.from && offset <= task.to) ?? null;
 }
 
-function mergeHeadings(source: string, parsed: MarkdownHeading[]): MarkdownHeading[] {
+function mergeHeadings(lines: Lines, parsed: MarkdownHeading[]): MarkdownHeading[] {
   const headings = new Map(parsed.map((heading) => [heading.from, heading]));
-  const lines = linesOf(source);
   let inFence = false;
   for (let index = 0; index < lines.length; index++) {
     const line = lines[index]!;
@@ -439,11 +487,12 @@ function mergeHeadings(source: string, parsed: MarkdownHeading[]): MarkdownHeadi
     if (inFence || headings.has(line.from)) continue;
     const match = lineText.match(/^(#{1,6})(?:[ \t]+|$)(.*)$/u);
     if (!match) continue;
-    const text = match[2].replace(/[ \t]+#+[ \t]*$/u, '').trim().normalize('NFC');
+    const text = headingText(match[2]);
     if (!text) continue;
-    headings.set(line.from, { ...rangeAt(source, line.from, line.to), id: '', level: match[1].length, text, slug: slugify(text) });
+    headings.set(line.from, { ...rangeAt(lines, line.from, line.to), id: '', level: match[1].length, text, slug: slugify(text) });
   }
   inFence = false;
+  let nextHeading = 0;
   for (let index = 0; index + 1 < lines.length; index++) {
     const line = lines[index]!;
     const lineText = line.text.replace(/\r$/u, '');
@@ -456,12 +505,14 @@ function mergeHeadings(source: string, parsed: MarkdownHeading[]): MarkdownHeadi
     if (nonParagraphPrefix.test(lineText)) continue;
     // 行落在已有 heading 节点范围内(如 lezer 的多行 SetextHeading)时不再补充,
     // 防止 "para1\npara2\n---" 被算成两个标题(角标/TOC 双条目)。
-    if ([...headings.values()].some((heading) => line.from > heading.from && line.from < heading.to)) continue;
+    while (nextHeading < parsed.length && parsed[nextHeading].to <= line.from) nextHeading++;
+    if (nextHeading < parsed.length && parsed[nextHeading].from < line.from) continue;
     const underline = lines[index + 1]!.text.trim();
     const level = /^=+$/u.test(underline) ? 1 : /^-+$/u.test(underline) ? 2 : null;
+    if (level === null) continue;
     const text = lineText.trim().normalize('NFC');
-    if (level === null || !text) continue;
-    headings.set(line.from, { ...rangeAt(source, line.from, lines[index + 1]!.to), id: '', level, text, slug: slugify(text) });
+    if (!text) continue;
+    headings.set(line.from, { ...rangeAt(lines, line.from, lines[index + 1]!.to), id: '', level, text, slug: slugify(text) });
   }
   return [...headings.values()]
     .sort((a, b) => a.from - b.from)
@@ -525,16 +576,16 @@ export function markdownBlockAt(source: string, from: number, to: number = from)
     return null;
   };
   const mermaid = specialMatch(analysis.mermaidBlocks);
-  if (mermaid) return { ...rangeAt(source, mermaid.from, mermaid.to), kind: 'mermaid', headingPath };
+  if (mermaid) return { ...rangeOnly(mermaid), kind: 'mermaid', headingPath };
   const math = specialMatch(analysis.mathBlocks);
-  if (math) return { ...rangeAt(source, math.from, math.to), kind: 'math', headingPath };
+  if (math) return { ...rangeOnly(math), kind: 'math', headingPath };
   const code = specialMatch(analysis.codeBlocks);
-  if (code) return { ...rangeAt(source, code.from, code.to), kind: 'code', headingPath };
+  if (code) return { ...rangeOnly(code), kind: 'code', headingPath };
   const table = specialMatch(analysis.tables);
-  if (table) return { ...rangeAt(source, table.from, table.to), kind: 'table', headingPath };
+  if (table) return { ...rangeOnly(table), kind: 'table', headingPath };
   const section = headingSectionFor(analysis, from);
-  if (section) return { ...rangeAt(source, section.from, section.to), kind: 'section', headingPath };
-  return { ...rangeAt(source, 0, source.length), kind: 'paragraph', headingPath };
+  if (section) return { ...rangeOnly(section), kind: 'section', headingPath };
+  return { ...rangeAt(linesOf(source), 0, source.length), kind: 'paragraph', headingPath };
 }
 
 export function isRangeWithinSingleMarkdownBlock(source: string, from: number, to: number): boolean {

@@ -9,6 +9,7 @@ import { useDebouncedValue } from '../hooks/useDebouncedValue';
 type FindReplacePanelProps = {
   visible: boolean;
   focusTarget: 'find' | 'replace';
+  focusRequestId: number;
   source: string;
   readOnly: boolean;
   onClose: () => void;
@@ -29,6 +30,7 @@ const LATE_RETRY_MS = 200;
 export function FindReplacePanel({
   visible,
   focusTarget,
+  focusRequestId,
   source,
   readOnly,
   onClose,
@@ -41,9 +43,6 @@ export function FindReplacePanel({
   const [replacement, setReplacement] = useState('');
   const [options, setOptions] = useState(defaultOptions);
   const [activeIndex, setActiveIndex] = useState(0);
-  // 展开状态(对齐 Typora 范式):面板每次打开默认折叠(只显示查找),Ctrl+H 触发时
-  // 才展开第二行;面板打开期间用户可手动 toggle 且不会被 focusTarget 后续变化覆盖。
-  // 关闭重新打开重置初始状态。
   const [expanded, setExpanded] = useState(() => visible && focusTarget === 'replace');
   const wasVisibleRef = useRef(visible);
   // 导航去重键:面板重新打开时应重新跳到第一个匹配。
@@ -52,14 +51,18 @@ export function FindReplacePanel({
     if (visible && !wasVisibleRef.current) {
       setExpanded(focusTarget === 'replace');
       lastNavKeyRef.current = '';
+    } else if (visible && focusTarget === 'replace') {
+      setExpanded(true);
     }
     wasVisibleRef.current = visible;
-  }, [focusTarget, visible]);
+  }, [focusTarget, focusRequestId, visible]);
   const deferredQuery = useDebouncedValue(query, 120);
   const deferredSource = useDebouncedValue(source, 120);
   const matches = useMemo(
-    () => findSearchMatches(deferredSource, deferredQuery, options),
-    [deferredQuery, deferredSource, options],
+    () => visible && deferredSource === source && deferredQuery === query
+      ? findSearchMatches(source, query, options)
+      : [],
+    [visible, deferredQuery, deferredSource, source, query, options],
   );
 
   useEffect(() => {
@@ -69,19 +72,10 @@ export function FindReplacePanel({
 
   useEffect(() => {
     if (!visible) return;
-    // 多次 focus 兜底 Vditor IR selectionchange 异步抢回焦点的场景:
-    // Esc 关搜索后 IR 抢焦 → 再 Ctrl+F → 必须确保 input 拿到并保持焦点,
-    // 否则后续 type 会注入文档(破坏内容)。
-    //
-    // 三段抢焦的时间点是实测推导:
-    // - 立即 + rAF:覆盖 React commit 后第一帧
-    // - EARLY_RETRY_MS = 50ms:覆盖 Vditor selectionchange 在 microtask 回调里
-    //   call editor.focus() 的链路
-    // - LATE_RETRY_MS = 200ms:兜底 Windows WebView2 偶发的 input focus reset
-    //   (实测 Tauri Webview 在快速键盘输入时会丢一次 focus 事件)
+    // WebView2 可能在快速输入时重置焦点，短暂重试以免后续输入落入正文。
     const grab = () => {
       const input = focusTarget === 'replace' ? replaceInputRef.current : findInputRef.current;
-      if (!input) return;
+      if (!input || document.activeElement === input) return;
       input.focus();
       input.select();
     };
@@ -94,7 +88,7 @@ export function FindReplacePanel({
       window.clearTimeout(t1);
       window.clearTimeout(t2);
     };
-  }, [focusTarget, visible]);
+  }, [focusTarget, focusRequestId, visible]);
 
   useEffect(() => {
     if (!visible || matches.length === 0) return;
@@ -125,6 +119,7 @@ export function FindReplacePanel({
 
   if (!visible) return null;
 
+  const cannotReplace = readOnly || !query || (deferredSource === source && deferredQuery === query && matches.length === 0);
   const current = matches.length === 0 ? 0 : Math.min(activeIndex + 1, matches.length);
 
   const move = (direction: 1 | -1) => {
@@ -222,8 +217,8 @@ export function FindReplacePanel({
               placeholder="替换为"
               disabled={readOnly}
             />
-            <button type="button" className="find-action" onClick={replaceCurrent} disabled={readOnly || matches.length === 0} title="替换 (Enter)">替换</button>
-            <button type="button" className="find-action" onClick={replaceAll} disabled={readOnly || matches.length === 0} title="全部替换">全部</button>
+            <button type="button" className="find-action" onClick={replaceCurrent} disabled={cannotReplace} title="替换 (Enter)">替换</button>
+            <button type="button" className="find-action" onClick={replaceAll} disabled={cannotReplace} title="全部替换">全部</button>
           </div>
         )}
       </div>

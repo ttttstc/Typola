@@ -5,10 +5,6 @@ export type DiffHunk = {
   text: string;
 };
 
-/**
- * 简单的行级 diff,使用最长公共子序列(LCS)实现。
- * 适合查看 Claude 改了哪几行,不做 fancy 渲染。
- */
 function splitLines(text: string): string[] {
   if (text === '') return [];
   return text.split(/\r\n|\r|\n/);
@@ -33,8 +29,32 @@ function lcsTable(a: string[], b: string[]): number[][] {
 export function diffTexts(before: string, after: string): { hunks: DiffHunk[] } {
   const a = splitLines(before);
   const b = splitLines(after);
-  const table = lcsTable(a, b);
+  if (a.length + b.length <= 2000) return { hunks: diffLines(a, b) };
+  let prefix = 0;
+  let suffix = 0;
+  const overlap = Math.min(a.length, b.length);
+  while (prefix < overlap && a[prefix] === b[prefix]) prefix++;
+  while (suffix < overlap - prefix && a[a.length - suffix - 1] === b[b.length - suffix - 1]) suffix++;
+
   const hunks: DiffHunk[] = [];
+  const append = (op: DiffOp, lines: string[]) => {
+    if (lines.length) hunks.push({ op, text: lines.join('\n') });
+  };
+  append('equal', a.slice(0, prefix));
+  const left = a.slice(prefix, a.length - suffix);
+  const right = b.slice(prefix, b.length - suffix);
+  if (left.length + right.length <= 2000) {
+    hunks.push(...diffLines(left, right));
+  } else {
+    append('delete', left);
+    append('insert', right);
+  }
+  append('equal', a.slice(a.length - suffix));
+  return { hunks };
+}
+
+function diffLines(a: string[], b: string[]): DiffHunk[] {
+  const table = lcsTable(a, b);
   let i = a.length;
   let j = b.length;
   const stack: DiffHunk[] = [];
@@ -59,8 +79,5 @@ export function diffTexts(before: string, after: string): { hunks: DiffHunk[] } 
     stack.push({ op: 'insert', text: b[j - 1] });
     j--;
   }
-  for (let k = stack.length - 1; k >= 0; k--) {
-    hunks.push(stack[k]);
-  }
-  return { hunks };
+  return stack.reverse();
 }

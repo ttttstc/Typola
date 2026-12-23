@@ -42,4 +42,21 @@ describe('markdownToExportHtml', () => {
   it('strips leading frontmatter before export', async () => {
     await expect(markdownToExportHtml('---\ntitle: 草稿\n---\n# 正文')).resolves.not.toContain('title: 草稿');
   });
+
+  it('只在普通文本中识别高亮，保留行内代码、围栏内容、原生代码标签和链接地址', async () => {
+    const target = document.createElement('div');
+    await markdownToExportHtml([
+      '==重点== 和 `a == b && c == d`',
+      '<code>==原样==</code>',
+      '[链接](https://example.com/==value==)',
+      '~~~js',
+      'if (a == b && c == d)',
+      '~~~',
+    ].join('\n\n'), { target });
+    expect(Array.from(target.querySelectorAll('mark'), (el) => el.textContent)).toEqual(['重点']);
+    expect(Array.from(target.querySelectorAll('code'), (el) => el.textContent?.trim())).toEqual([
+      'a == b && c == d', '==原样==', 'if (a == b && c == d)',
+    ]);
+    expect(target.querySelector('a')?.getAttribute('href')).toBe('https://example.com/==value==');
+  });
 });

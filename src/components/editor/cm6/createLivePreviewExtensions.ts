@@ -8,6 +8,8 @@ import {
   TableStyle,
   TableTheme,
 } from 'codemirror-markdown-tables';
+import { blockBoundaryKeymap } from './blockBoundaryKeymap';
+import { redoWithInputCursor } from './historyNavigation';
 import { codeBlockCopyExtension } from './codeBlockCopyExtension';
 import { imageFallbackExtension } from './imageFallbackExtension';
 import { imageAssetExtension } from './imageAssetExtension';
@@ -67,7 +69,12 @@ const typolaTableExtension = markdownTables({
   handlePosition: 'outside',
   lineWrapping: 'wrap',
   extensions: [keymap.of(defaultKeymap)],
-  globalKeyBindings: [...historyKeymap, ...searchKeymap],
+  globalKeyBindings: [
+    { key: 'Mod-y', run: redoWithInputCursor },
+    { key: 'Mod-Shift-z', run: redoWithInputCursor },
+    ...historyKeymap,
+    ...searchKeymap,
+  ],
 });
 
 export type LivePreviewCompartments = {
@@ -125,13 +132,13 @@ function previewExtensions(options: Pick<CreateLivePreviewExtensionsOptions, 'li
     hardBreakExtension(),
     highlightExtension(),
     htmlPreviewExtension(),
+    blockBoundaryKeymap,
     inlinePreview(),
     typolaTableExtension,
     ...tableInteractionExtension(options.locale),
     imageBlocks(),
     imagePathExtension(),
     imageFallbackExtension(),
-    imageAssetExtension(),
     mathPreviewExtension(options.themeId),
     mermaidPreviewExtension(options.themeId),
     codeBlockCopyExtension(),

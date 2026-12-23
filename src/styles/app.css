@@ -274,31 +274,6 @@ html, body, #root {
   border-color: var(--theme-border-hover);
 }
 
-.update-card-progress {
-  height: 3px;
-  margin-top: 3px;
-  overflow: hidden;
-  border-radius: 999px;
-  background: color-mix(in oklch, var(--theme-accent) 14%, var(--theme-control-bg));
-}
-
-.update-card-progress > span {
-  display: block;
-  height: 100%;
-  border-radius: inherit;
-  background: var(--theme-accent);
-  transition: width 180ms ease-out;
-}
-
-.update-card-spinner {
-  width: 16px;
-  height: 16px;
-  border: 2px solid var(--theme-border-soft);
-  border-top-color: var(--theme-accent);
-  border-radius: 50%;
-  animation: export-toast-spin 700ms linear infinite;
-}
-
 .export-toast-body {
   display: flex;
   align-items: flex-start;
@@ -1562,7 +1537,7 @@ html[data-runtime='tauri'][data-platform='macos'] .app-toolbar {
      actually reach the heading text. Review #3 on PR #173. */
   color: inherit;
   font-family: var(--font-body);
-  line-height: 18px;
+  line-height: 20px;
   text-align: left;
   cursor: pointer;
   transition:
@@ -2818,7 +2793,6 @@ html[data-doc-mode='review'][data-review-enhance-marks='true'] .cm-line.typola-c
   .export-toast,
   .export-toast-spinner,
   .update-card,
-  .update-card-spinner,
   .html-preview-state-icon,
   .html-preview-refreshing,
   .word-preview-button-spinner,
@@ -4930,6 +4904,8 @@ html[data-theme-id='brutalist'] .file-tree-folder-chevron {
 }
 
 .diff-preview-body {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   flex: 1;
   overflow: auto;
   padding: 12px 16px;
@@ -11610,6 +11586,7 @@ button[data-tooltip]:disabled::before {
 /* WYSIWYG shows the real Markdown source line for every visible editor line. */
 .cm-block-line-number-gutter {
   min-width: 38px;
+  text-align: right;
   color: var(--theme-editor-gutter-text);
   background: var(--theme-editor-gutter-bg);
   border-right: 1px solid var(--theme-border-soft);

@@ -59,6 +59,21 @@ describe('codeBlockCopyExtension', () => {
     expect(view.contentDOM.querySelectorAll('button.typola-cm6-code-copy').length).toBe(1);
   });
 
+  it('视口中的语法树解析延迟时，复制按钮在解析后自动出现', async () => {
+    const base = Date.now();
+    let ticks = 0;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => base + (++ticks * 1000));
+    try {
+      view = createView('```mermaid\ngraph TD\n```\n\n```math\nx=1\n```\n\n```js\ncode\n```');
+      view.dispatch({ selection: { anchor: view.state.doc.length } });
+    } finally {
+      clock.mockRestore();
+    }
+    await vi.waitFor(() => {
+      expect(view!.contentDOM.querySelectorAll('button.typola-cm6-code-copy')).toHaveLength(1);
+    });
+  });
+
   it('点击按钮复制块内代码(不含 fence 行)并短暂显示"已复制"', async () => {
     const writeText = vi.fn(async () => {});
     Object.defineProperty(navigator, 'clipboard', {

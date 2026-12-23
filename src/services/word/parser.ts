@@ -11,7 +11,8 @@ import {
   PageNumber,
   type FileChild,
 } from 'docx';
-import { readFile } from '@tauri-apps/plugin-fs';
+import { ExportImageError, isRemoteExportImage, readExportImage, type ExportImage } from '../exportAssetResolver';
+import { stripFrontmatter } from '../markdownAnalysisService';
 import type { PresetConfig } from './types';
 import { getPreset, DEFAULT_PRESET_ID } from './config';
 import {
@@ -33,9 +34,10 @@ import {
 } from './chart-handler';
 import { findHtmlTableBlocks } from '../htmlTableBlockService';
 
+type WordImage = { type: Exclude<ExportImage['type'], 'webp'>; data: Uint8Array };
 type WordParserContext = {
-  imageData?: Map<string, Promise<Uint8Array | undefined>>;
-  documentDir?: string;
+  imageData: Map<string, WordImage>;
+  documentPath?: string;
 };
 
 // ---------------------------------------------------------------------------
@@ -58,13 +60,9 @@ export async function markdownToDocx(
     onProgress?: (progress: number, detail: string) => void;
   },
 ): Promise<Blob> {
-  void options?.fileName;
-  void options?.filePath;
   const config = preset ?? getPreset(DEFAULT_PRESET_ID);
-
-  // 1. 预处理：去除 HTML 注释
-  const processed = content.replace(/<!--[\s\S]*?-->/g, '');
-  const context = createWordParserContext(processed, options?.filePath);
+  const processed = stripFrontmatter(content);
+  const context = { documentPath: options?.filePath, imageData: new Map<string, WordImage>() };
   options?.onProgress?.(28, '解析 Markdown 结构');
 
   // 2. 状态机 → 段落
@@ -119,13 +117,11 @@ export async function markdownToDocx(
 // State machine
 // ---------------------------------------------------------------------------
 
-type ParserState = 'normal' | 'code_block' | 'mermaid_block';
-
 // Exported for Word export parser regression tests.
 export async function parseLines(
   content: string,
   config: PresetConfig,
-  context: WordParserContext = {},
+  context: WordParserContext = { imageData: new Map() },
 ): Promise<FileChild[]> {
   const paragraphs: FileChild[] = [];
   const tableBlocks = findHtmlTableBlocks(content);
@@ -153,11 +149,18 @@ async function parseMarkdownLines(
   context: WordParserContext,
 ): Promise<FileChild[]> {
   const paragraphs: FileChild[] = [];
-  const lines = content.split('\n');
+  const lines = content.split(/\r?\n/u);
+  let fence: { marker: string; language: string; lines: string[] } | undefined;
+  let inComment = false;
 
-  let state: ParserState = 'normal';
-  let buffer: string[] = [];
-  let codeLanguage = '';
+  const flushCode = () => {
+    if (!fence) return;
+    const code = fence.lines.join('\n');
+    paragraphs.push(...(fence.language === 'mermaid'
+      ? createMermaidFallback(code, config)
+      : createCodeFallback(code, fence.language, config)));
+    fence = undefined;
+  };
 
   // 用于暂存连续引用行和连续表格行
   let quoteBuffer: string[] = [];
@@ -188,54 +191,35 @@ async function parseMarkdownLines(
   };
 
   for (const rawLine of lines) {
-    const line = rawLine;
-
-    // ---- code_block ----
-    if (state === 'code_block') {
-      if (line.trimStart().startsWith('```')) {
-        paragraphs.push(...addCodeBlock(buffer, codeLanguage, config));
-        buffer = [];
-        state = 'normal';
-      } else {
-        buffer.push(line);
-      }
+    if (fence) {
+      const closing = rawLine.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/u);
+      if (closing?.[1].startsWith(fence.marker)) flushCode();
+      else fence.lines.push(rawLine);
       continue;
     }
 
-    // ---- mermaid_block ----
-    if (state === 'mermaid_block') {
-      if (line.trimStart().startsWith('```')) {
-        paragraphs.push(...createMermaidFallback(buffer.join('\n'), config));
-        buffer = [];
-        state = 'normal';
-      } else {
-        buffer.push(line);
-      }
-      continue;
+    let line = rawLine;
+    if (inComment) {
+      const end = line.indexOf('-->');
+      if (end < 0) continue;
+      line = line.slice(end + 3);
+      inComment = false;
     }
 
-    // ---- normal ----
-
-    // Mermaid 代码块
-    if (line.trimStart().startsWith('```mermaid')) {
+    const opening = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/u);
+    if (opening) {
       flushQuote();
       flushTable();
-      state = 'mermaid_block';
-      buffer = [];
+      fence = { marker: opening[1], language: opening[2].trim(), lines: [] };
       continue;
     }
 
-    // 普通代码块
-    if (line.trimStart().startsWith('```')) {
-      flushQuote();
-      flushTable();
-      codeLanguage = line.trimStart().slice(3).trim();
-      state = 'code_block';
-      buffer = [];
-      continue;
+    line = line.replace(/<!--.*?-->/gu, '');
+    const start = line.indexOf('<!--');
+    if (start >= 0) {
+      inComment = true;
+      line = line.slice(0, start);
     }
-
-    // --- 以下均为 normal 状态下的模式匹配 ---
 
     // 1. 空行
     if (line.trim() === '') {
@@ -286,10 +270,10 @@ async function parseMarkdownLines(
     flushQuote();
 
     // 7. 图片（独立行）
-    const imgMatch = line.trim().match(/^!\[([^\]]*)\]\(([^)]+)\)$/);
+    const imgMatch = line.trim().match(/^!\[([^\]]*)\]\((?:<([^>]+)>|(.+?))(?:\s+["'][^"']*["'])?\)$/u);
     if (imgMatch) {
       flushTable();
-      const imgParagraphs = await addImage(imgMatch[2], imgMatch[1], config, context);
+      const imgParagraphs = await addImage(imgMatch[2] ?? imgMatch[3], imgMatch[1], config, context);
       paragraphs.push(...imgParagraphs);
       continue;
     }
@@ -317,13 +301,7 @@ async function parseMarkdownLines(
     paragraphs.push(addParagraph(line, config));
   }
 
-  // 处理末尾残留状态
-  if (state === 'code_block') {
-    paragraphs.push(...addCodeBlock(buffer, codeLanguage, config));
-  } else if (state === 'mermaid_block') {
-    paragraphs.push(...createMermaidFallback(buffer.join('\n'), config));
-  }
-
+  flushCode();
   flushQuote();
   flushTable();
 
@@ -399,26 +377,12 @@ function buildPageNumber(
 // Helper: image utilities
 // ---------------------------------------------------------------------------
 
-/** 从文件路径提取扩展名（小写，无点） */
-function extractExtension(path: string): string {
-  const match = path.match(/\.([a-z]{2,4})$/i);
-  return match ? match[1].toLowerCase() : '';
-}
-
 /** MIME 子类型 → docx ImageRun type */
 function mimeToDocxType(mimeSub: string): 'jpg' | 'png' | 'gif' | 'bmp' {
   if (mimeSub === 'jpeg' || mimeSub === 'jpg') return 'jpg';
   if (mimeSub === 'gif') return 'gif';
   if (mimeSub === 'bmp') return 'bmp';
   // 默认 png（覆盖 png、svg+xml 等不支持的类型）
-  return 'png';
-}
-
-/** 文件扩展名 → docx ImageRun type，默认 png */
-function extToDocxType(ext: string): 'jpg' | 'png' | 'gif' | 'bmp' {
-  if (ext === 'jpg' || ext === 'jpeg') return 'jpg';
-  if (ext === 'gif') return 'gif';
-  if (ext === 'bmp') return 'bmp';
   return 'png';
 }
 
@@ -729,12 +693,21 @@ function addHorizontalRule(config: PresetConfig): Paragraph {
   });
 }
 
-function addCodeBlock(
-  lines: string[],
-  language: string,
-  config: PresetConfig,
-): Paragraph[] {
-  return createCodeFallback(lines.join('\n'), language, config);
+async function webpToPng(data: Uint8Array<ArrayBuffer>): Promise<Uint8Array> {
+  const bitmap = await createImageBitmap(new Blob([data], { type: 'image/webp' }));
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = bitmap.width;
+    canvas.height = bitmap.height;
+    const context = canvas.getContext('2d');
+    if (!context) throw new ExportImageError('无法转换 WebP 图片。');
+    context.drawImage(bitmap, 0, 0);
+    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
+    if (!blob) throw new ExportImageError('无法转换 WebP 图片。');
+    return new Uint8Array(await blob.arrayBuffer());
+  } finally {
+    bitmap.close();
+  }
 }
 
 async function addImage(
@@ -762,104 +735,37 @@ async function addImage(
       ],
     });
 
-  // HTTP/HTTPS URL：受 CSP 限制，使用占位符
-  if (/^https?:\/\//i.test(url)) {
+  if (isRemoteExportImage(url)) {
     return [createPlaceholder(), ...caption];
   }
 
-  try {
-    let data: Uint8Array;
-    let imageType: 'jpg' | 'png' | 'gif' | 'bmp';
-
-    // Data URI：解析 base64 数据
-    const dataUriMatch = url.match(/^data:image\/([a-z+]+);base64,(.+)$/i);
-    if (dataUriMatch) {
-      const mimeSub = dataUriMatch[1].toLowerCase();
-      imageType = mimeToDocxType(mimeSub);
-      const base64 = dataUriMatch[2];
-      const binary = atob(base64);
-      data = new Uint8Array(binary.length);
-      for (let i = 0; i < binary.length; i++) {
-        data[i] = binary.charCodeAt(i);
-      }
+  let image = context.imageData.get(url);
+  if (!image) {
+    const dataUri = url.match(/^data:image\/([a-z+]+);base64,(.+)$/iu);
+    if (dataUri) {
+      const data = Uint8Array.from(atob(dataUri[2]), (char) => char.charCodeAt(0));
+      image = { type: mimeToDocxType(dataUri[1].toLowerCase()), data };
     } else {
-      // 本地路径：使用 Tauri readFile 读取
-      // 推断图片类型
-      const ext = extractExtension(url);
-      imageType = extToDocxType(ext);
-
-      // 解析路径：支持相对路径（以 ./ 开头的）
-      const filePath = resolveWordImagePath(url, context.documentDir);
-      data = await context.imageData?.get(filePath) ?? await readFile(filePath);
-      if (!data) throw new Error(`图片读取失败: ${filePath}`);
+      const { data, type } = await readExportImage(context.documentPath, url);
+      image = type === 'webp' ? { type: 'png', data: await webpToPng(data) } : { type, data };
     }
-
-    // 解析原始图片尺寸（像素）
-    const dimensions = parseImageDimensions(data);
-
-    // 计算输出尺寸：按 config.image 约束缩放
-    const { width: pixelWidth, height: pixelHeight } = calculateImageSize(
-      dimensions,
-      config,
-    );
-
-    return [
-      new Paragraph({
-        alignment: AlignmentType.CENTER,
-        spacing: { before: 80, after: 80 },
-        children: [
-          new ImageRun({
-            type: imageType,
-            data,
-            transformation: {
-              width: pixelWidth,
-              height: pixelHeight,
-            },
-            altText: {
-              name: alt || 'image',
-              description: alt,
-            },
-          }),
-        ],
-      }),
-      ...caption,
-    ];
-  } catch {
-    // 读取或解析失败时优雅降级为文本占位符
-    return [createPlaceholder(), ...caption];
-  }
-}
-
-function createWordParserContext(content: string, documentPath?: string): WordParserContext {
-  const documentDir = documentPath ? dirname(documentPath) : undefined;
-  const imageData = new Map<string, Promise<Uint8Array | undefined>>();
-  const imagePattern = /!\[[^\]]*\]\(([^)\s]+)(?:\s+["'][^"']*["'])?\)/gu;
-
-  for (const match of content.matchAll(imagePattern)) {
-    const url = match[1];
-    if (/^(?:https?:|data:)/iu.test(url)) continue;
-    const path = resolveWordImagePath(url, documentDir);
-    if (!imageData.has(path)) {
-      imageData.set(path, readFile(path).catch(() => undefined));
-    }
+    context.imageData.set(url, image);
   }
 
-  return { documentDir, imageData };
-}
-
-function dirname(path: string): string | undefined {
-  const index = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
-  return index > 0 ? path.slice(0, index) : undefined;
-}
-
-// Exported for deterministic path regression tests.
-export function resolveWordImagePath(url: string, documentDir?: string): string {
-  if (!documentDir || /^(?:[A-Za-z]:[\\/]|[\\/]{2}|\/)/u.test(url)) return url;
-  const separator = documentDir.includes('\\') ? '\\' : '/';
-  const relative = url
-    .replace(/^\.\/[\\/]?/u, '')
-    .replace(/[\\/]/gu, separator);
-  return `${documentDir}${separator}${relative}`;
+  return [
+    new Paragraph({
+      alignment: AlignmentType.CENTER,
+      spacing: { before: 80, after: 80 },
+      children: [
+        new ImageRun({
+          ...image,
+          transformation: calculateImageSize(parseImageDimensions(image.data), config),
+          altText: { name: alt || 'image', description: alt },
+        }),
+      ],
+    }),
+    ...caption,
+  ];
 }
 
 function createImageCaption(alt: string, config: PresetConfig): Paragraph[] {

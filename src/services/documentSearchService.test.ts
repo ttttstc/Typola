@@ -7,6 +7,22 @@ import {
 } from './documentSearchService';
 
 describe('documentSearchService', () => {
+  it('超过五千个命中仍全部替换，保留文稿头', () => {
+    const header = '---\ntitle: 甲\n---\n';
+    const source = header + '甲 '.repeat(5001);
+    const matches = findSearchMatches(source, '甲', { caseSensitive: false, wholeWord: false, regex: false });
+    expect(matches).toHaveLength(5001);
+    expect(replaceAllSearchMatches(source, matches, '乙')).toBe(header + '乙 '.repeat(5001));
+  });
+
+  it('零宽匹配跳过完整的增补字符，序号与查找结果一致', () => {
+    const source = '---\ntitle: x\n---\n🙂x🙂x';
+    const options = { caseSensitive: true, wholeWord: false, regex: true };
+    const query = '(?=🙂)|x';
+    const matches = findSearchMatches(source, query, options);
+    expect(matches.map(m => m.text)).toEqual(['x', 'x']);
+    expect(getSearchMatchOccurrenceIndex(source, matches[1], query, options)).toBe(1);
+  });
   it('does not search leading frontmatter', () => {
     expect(findSearchMatches('---\ntitle: 草稿\n---\n正文 草稿', '草稿', { caseSensitive: false, wholeWord: false, regex: false })).toHaveLength(1);
   });

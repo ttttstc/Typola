@@ -78,12 +78,12 @@ describe('FileTreePanel context menu', () => {
       }));
     });
 
-    expect(host.textContent).toContain('在 Typola 打开');
-    expect(host.textContent).toContain('用系统默认应用打开');
-    expect(host.textContent).toContain('打开所在文件夹');
-    expect(host.textContent).toContain('复制路径');
+    expect(document.body.textContent).toContain('在 Typola 打开');
+    expect(document.body.textContent).toContain('用系统默认应用打开');
+    expect(document.body.textContent).toContain('打开所在文件夹');
+    expect(document.body.textContent).toContain('复制路径');
 
-    const revealButton = Array.from(host.querySelectorAll<HTMLButtonElement>('.file-tree-context-menu button'))
+    const revealButton = Array.from(document.body.querySelectorAll<HTMLButtonElement>('.file-tree-context-menu button'))
       .find((button) => button.textContent?.includes('打开所在文件夹'));
     act(() => {
       revealButton!.click();
@@ -99,7 +99,7 @@ describe('FileTreePanel context menu', () => {
       }));
     });
 
-    const externalButton = Array.from(host.querySelectorAll<HTMLButtonElement>('.file-tree-context-menu button'))
+    const externalButton = Array.from(document.body.querySelectorAll<HTMLButtonElement>('.file-tree-context-menu button'))
       .find((button) => button.textContent?.includes('用系统默认应用打开'));
     act(() => {
       externalButton!.click();

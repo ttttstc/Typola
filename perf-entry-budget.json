@@ -1,20 +1,20 @@
 {
   "_meta": {
-    "capturedAt": "2026-09-26 06:14",
+    "capturedAt": "2026-12-23 17:14",
     "source": "dist/index.html"
   },
-  "totalGzipKb": 502.18,
+  "totalGzipKb": 343.21,
   "entryCount": 10,
   "entries": {
-    "assets/index-BzrgJ4CL.js": 201.15,
+    "assets/index-BfSvv38q.js": 200.02,
     "assets/rolldown-runtime-BM3Ffeng.js": 0.66,
-    "assets/tauri-vendor-B-zWUm0N.js": 7.26,
+    "assets/tauri-vendor-CNsRTKKK.js": 7.23,
     "assets/react-vendor-Cy1Chl5k.js": 57.59,
-    "assets/ui-vendor-CcvS_qMi.js": 7.54,
-    "assets/editor-core-vendor-BdHYhki9.js": 76.05,
-    "assets/editor-language-vendor-BtN1Apg8.js": 107.12,
-    "assets/markdownAnalysisService-CRLlMjoz.js": 3.03,
+    "assets/ui-vendor-DQRUD1D-.js": 7.49,
+    "assets/htmlExportPresets-kyyZRYZF.js": 2.75,
+    "assets/markdown-parser-DgrO0YfV.js": 22.38,
+    "assets/markdownAnalysisService-DsNI0F19.js": 3.36,
     "assets/config-DpSL5vIo.js": 1.87,
-    "assets/index-Dk-_p2Bi.css": 39.9
+    "assets/index-CXv3iRnA.css": 39.87
   }
 }

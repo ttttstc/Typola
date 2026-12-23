@@ -18,9 +18,7 @@ import { firstOpenableDocumentPath, isOpenableDocumentPath } from '../services/f
 import { useSettings } from '../hooks/useSettings';
 import {
   checkForAppUpdate,
-  downloadAppUpdate,
   getDistributionKind,
-  installDownloadedAppUpdate,
   openReleaseForVersion,
   type AppUpdateState,
   type DistributionKind,
@@ -80,12 +78,12 @@ import {
 } from '../services/agent/skillHub';
 import { useTocState } from '../hooks/useTocState';
 import { useWorkspaceWatch } from '../hooks/useWorkspaceWatch';
-import type { ImageInsertRequest, SourceHeadingScrollRequest } from '../components/EditorPane';
+import type { EditorSessions, ImageInsertRequest, SourceHeadingScrollRequest } from '../components/EditorPane';
 import type { TypolaEditorKernel } from '../types/editorCore';
 import type { FormatAction } from '../components/EditorContextMenu';
 import type { PreviewScrollHandle } from '../types/previewScroll';
-import { useDebouncedValue } from '../hooks/useDebouncedValue';
-import { analyzeMarkdown, type MarkdownLink } from '../services/markdownAnalysisService';
+import { useMarkdownOverview } from '../hooks/useMarkdownOverview';
+import type { MarkdownLink } from '../services/markdownAnalysisService';
 import { getRecentFiles, type RecentFile } from '../services/recentFilesService';
 import type { SearchMatch, SearchOptions } from '../services/documentSearchService';
 import { createImageMarkdown } from '../services/editAssistService';
@@ -285,7 +283,7 @@ export function AppLayout() {
   // P1-E:从外部(场景卡)跳转时指定的初始段
   const [settingsInitialSection, setSettingsInitialSection] = useState<'aiCli' | undefined>(undefined);
   const [findVisible, setFindVisible] = useState(false);
-  const [findFocusTarget, setFindFocusTarget] = useState<'find' | 'replace'>('find');
+  const [findFocusRequest, setFindFocusRequest] = useState<{ target: 'find' | 'replace'; id: number }>({ target: 'find', id: 0 });
   const [quickOpenVisible, setQuickOpenVisible] = useState(false);
   // 跳转到行弹窗:CM6 侧 Mod-g dispatch 'typola:goto-line' CustomEvent 打开。
   const [gotoLineVisible, setGoToLineVisible] = useState(false);
@@ -311,6 +309,7 @@ export function AppLayout() {
   const [distributionKind, setDistributionKind] = useState<DistributionKind>('installed');
   const [pdfExporting, setPdfExporting] = useState(false);
   const [wordExporting, setWordExporting] = useState(false);
+  const [htmlExporting, setHtmlExporting] = useState(false);
   const [exportToast, setExportToast] = useState<{
     type: 'running' | 'success' | 'error';
     title: string;
@@ -407,8 +406,10 @@ export function AppLayout() {
     file,
     openTabs,
     activeTabId,
+    editorDocumentId,
+    documentPathsVersion,
+    getOpenTabByPath,
     fileRef,
-    documentRevisionRef,
     lastSelfWriteRef,
     dirtyPaths,
     saveVisualState,
@@ -420,7 +421,6 @@ export function AppLayout() {
     diffPreview,
     setDiffPreview,
     handleUnsavedChoice,
-    confirmCloseWithDirtyFiles,
     handleOpen,
     handleOpenFolder,
     handleNewFile,
@@ -452,20 +452,30 @@ export function AppLayout() {
     extractToc,
     beforeDocumentChangeRef: candidateNavigationGuardRef,
   });
+  const [editorSessions] = useState<EditorSessions>(() => new Map());
+  useEffect(() => {
+    const openIds = new Set(openTabs.map((tab) => tab.id));
+    for (const id of editorSessions.keys()) {
+      if (id !== editorDocumentId && !openIds.has(id)) editorSessions.delete(id);
+    }
+  }, [editorSessions, openTabs, editorDocumentId]);
   useEffect(() => {
     setFoldedHeadings(new Set());
-  }, [activeTabId]);
-  const debouncedAnalysisSource = useDebouncedValue(file.fileType === 'docx' ? '' : file.content, 180);
-  const markdownAnalysis = useMemo(
-    () => analyzeMarkdown(debouncedAnalysisSource),
-    [debouncedAnalysisSource],
+    setSourceHeadingScrollRequest(undefined);
+  }, [editorDocumentId]);
+  const { result: markdownAnalysis, current: analysisCurrent } = useMarkdownOverview(
+    file.fileType === 'docx' ? '' : file.content, editorDocumentId,
   );
   const documentStats = file.fileType === 'docx' ? undefined : markdownAnalysis.stats;
   useEffect(() => {
     // Ignore the previous tab's delayed value until it catches up with current source.
-    if (file.fileType === 'docx' || debouncedAnalysisSource !== file.content) return;
-    setToc(markdownAnalysis.headings.map(({ level, text }, index) => ({ level, text, id: `toc-${index}` })));
-  }, [debouncedAnalysisSource, file.content, file.fileType, markdownAnalysis, setToc]);
+    if (file.fileType === 'docx' || !analysisCurrent) return;
+    const headings = markdownAnalysis.headings;
+    setToc((old) => old.length === headings.length && old.every((item, i) =>
+      item.text === headings[i].text && item.level === headings[i].level)
+      ? old
+      : headings.map(({ level, text }, index) => ({ level, text, id: `toc-${index}` })));
+  }, [analysisCurrent, file.fileType, markdownAnalysis, setToc]);
   const [defaultAiWorkspaceRoot, setDefaultAiWorkspaceRoot] = useState('');
   useEffect(() => {
     if (!isTauriRuntime) return;
@@ -711,6 +721,12 @@ export function AppLayout() {
     return () => window.clearTimeout(timeout);
   }, [transientMessage]);
 
+  useEffect(() => {
+    const onParsePending = () => setTransientMessage('文档仍在解析，请稍后重试删除。');
+    window.addEventListener('typola:parse-pending', onParsePending);
+    return () => window.removeEventListener('typola:parse-pending', onParsePending);
+  }, []);
+
   const showExportToast = useCallback((toast: {
     type: 'running' | 'success' | 'error';
     title: string;
@@ -842,6 +858,7 @@ export function AppLayout() {
     if (file.dirty) {
       try {
         await handleSave();
+        if (fileRef.current.dirty || fileRef.current.path !== file.path) return;
       } catch (error) {
         await messageDialog(`保存当前文档失败：${String(error)}`, { title: 'AI 检视' });
         return;
@@ -900,7 +917,7 @@ export function AppLayout() {
       setAIReviewRunning(false);
       await messageDialog(String(error), { title: 'AI 检视失败' });
     }
-  }, [convManager, file.dirty, file.path, handleSave, reviewStateApi.state.comments, truncate]);
+  }, [convManager, file.dirty, file.path, fileRef, handleSave, reviewStateApi.state.comments, truncate]);
 
   const handleStopAIReview = useCallback(() => {
     pendingAIReviewRunRef.current = null;
@@ -1010,6 +1027,7 @@ export function AppLayout() {
     if (file.dirty) {
       try {
         await handleSave();
+        if (fileRef.current.dirty || fileRef.current.path !== file.path) return;
       } catch (error) {
         await messageDialog(`保存当前文档失败：${String(error)}`, { title: '发 AI 改' });
         return;
@@ -1078,10 +1096,37 @@ export function AppLayout() {
     } catch (error) {
       await messageDialog(String(error), { title: '发起 AI 修改失败' });
     }
-  }, [aiRevisions, file.dirty, file.path, handleSave, refreshRevisions, reviewStateApi, startInitialCandidate, truncate]);
+  }, [aiRevisions, file.dirty, file.path, fileRef, handleSave, refreshRevisions, reviewStateApi, startInitialCandidate, truncate]);
+
+  const handleExportHtml = useCallback(async () => {
+    if (wordExporting || pdfExporting || htmlExporting || file.fileType === 'docx') return;
+    setHtmlExporting(true);
+    showExportToast({ type: 'running', title: '正在导出 HTML' });
+    try {
+      const [{ createHtmlExportResult, exportHtmlDocument }, { markdownToExportHtml },
+        { getMermaidTheme }, { getHtmlExportPresetDefinition }] = await Promise.all([
+        import('../services/wechatPreviewService'), import('../services/markdownExportRenderer'),
+        import('../services/themeRegistry'), import('../services/htmlExportPresets'),
+      ]);
+      const html = await markdownToExportHtml(file.content, {
+        imageMode: 'source', theme: 'light', mermaidTheme: getMermaidTheme(settings.themeId),
+      });
+      const result = createHtmlExportResult(file.content, html, {
+        preset: getHtmlExportPresetDefinition(settings.htmlExportPresetId, settings.customHtmlExportPresets),
+        title: file.name,
+      });
+      const status = await exportHtmlDocument(result.clipboardHtml, file.name, undefined, file.path);
+      if (status === 'cancelled') setExportToast(null);
+      else showExportToast({ type: 'success', title: 'HTML 导出完成' });
+    } catch (error) {
+      showExportToast({ type: 'error', title: 'HTML 导出失败', detail: String(error) });
+    } finally {
+      setHtmlExporting(false);
+    }
+  }, [file, htmlExporting, pdfExporting, settings, showExportToast, wordExporting]);
 
   const handleExportWord = useCallback(async () => {
-    if (wordExporting || pdfExporting) return;
+    if (wordExporting || pdfExporting || htmlExporting) return;
     if (file.fileType === 'docx') {
       showExportToast({
         type: 'error',
@@ -1113,10 +1158,10 @@ export function AppLayout() {
     } finally {
       setWordExporting(false);
     }
-  }, [file.content, file.fileType, file.name, file.path, pdfExporting, showExportToast, wordExporting]);
+  }, [file.content, file.fileType, file.name, file.path, htmlExporting, pdfExporting, showExportToast, wordExporting]);
 
   const handleExportPdf = useCallback(async () => {
-    if (pdfExporting || wordExporting) return;
+    if (pdfExporting || wordExporting || htmlExporting) return;
     if (file.fileType === 'docx') {
       showExportToast({
         type: 'error',
@@ -1150,7 +1195,7 @@ export function AppLayout() {
     } finally {
       setPdfExporting(false);
     }
-  }, [file.content, file.fileType, file.name, file.path, pdfExporting, settings, showExportToast, wordExporting]);
+  }, [file.content, file.fileType, file.name, file.path, htmlExporting, pdfExporting, settings, showExportToast, wordExporting]);
 
   const replaceCurrentContent = useCallback((value: string) => {
     handleContentChange(value);
@@ -1190,6 +1235,10 @@ export function AppLayout() {
       content: originalContent,
     });
     const handle = editorCommandRef.current;
+    if (fileRef.current.path !== file.path || fileRef.current.content !== originalContent
+      || (handle && handle.getMarkdown() !== originalContent)) {
+      throw new Error('保存历史版本期间文档已切换或内容已变化，请重新核对候选稿。');
+    }
     if (handle?.commitAIReplacement) {
       handle.commitAIReplacement(merged);
     } else {
@@ -1222,7 +1271,7 @@ export function AppLayout() {
       appliedPendingCommentsRef.current = null;
     }
     setTransientMessage(`AI 改动已应用，并已保存应用前历史版本。${appliedNote}`);
-  }, [convManager.activeConvId, file.path, outputBaseDir, refreshDocumentHistories, replaceCurrentContent, reviewStateApi]), candidatePersistenceKey);
+  }, [convManager.activeConvId, file.path, fileRef, outputBaseDir, refreshDocumentHistories, replaceCurrentContent, reviewStateApi]), candidatePersistenceKey);
   const diffReviewState = diffReviewController.state;
   const markCandidateBaselineStale = diffReviewController.markBaselineStale;
   // 镜像当前打开 diff 的候选稿文件名,供 onApplyMerged 闭包在 apply 时比对。
@@ -1430,12 +1479,12 @@ export function AppLayout() {
   }, [diffReviewController, file.path, handleOpenPath, setLeftRailMode, setRightPanelMode]);
 
   const handleResetCandidateToLatestSource = useCallback(async () => {
-    if (externalChangeConflict) await handleAcceptExternal();
+    if (externalChangeConflict && !await handleAcceptExternal()) return;
     diffReviewController.resetToLatestSource();
   }, [diffReviewController, externalChangeConflict, handleAcceptExternal]);
 
   const handleRebaseCandidateToLatestSource = useCallback(async () => {
-    if (externalChangeConflict) await handleAcceptExternal();
+    if (externalChangeConflict && !await handleAcceptExternal()) return;
     diffReviewController.rebaseCandidateToLatestSource();
   }, [diffReviewController, externalChangeConflict, handleAcceptExternal]);
 
@@ -1727,7 +1776,7 @@ export function AppLayout() {
   }, [insertImageFromSource]);
 
   const openFindPanel = useCallback((focusTarget: 'find' | 'replace') => {
-    setFindFocusTarget(focusTarget);
+    setFindFocusRequest((previous) => ({ target: focusTarget, id: previous.id + 1 }));
     setFindVisible(true);
   }, []);
 
@@ -1879,16 +1928,6 @@ export function AppLayout() {
     setUpdateState({ phase: 'available', source: updateState.source, update: updateState.update });
   }, [updateState]);
 
-  const installUpdate = useCallback(async (source: UpdateSource, update: AvailableUpdate) => {
-    setUpdateState({ phase: 'installing', source, update });
-    try {
-      await installDownloadedAppUpdate(update.update);
-    } catch (error) {
-      updateOperationRef.current = false;
-      setUpdateState({ phase: 'error', source, update, message: toUpdateErrorMessage(error) });
-    }
-  }, []);
-
   const handleUpdateAction = useCallback(async () => {
     if (updateOperationRef.current) return;
     if (updateState.phase === 'error' && !updateState.update) {
@@ -1899,64 +1938,17 @@ export function AppLayout() {
     const { source, update } = updateState;
     updateOperationRef.current = true;
 
-    let currentDistribution: DistributionKind;
     try {
-      currentDistribution = await getDistributionKind();
-      setDistributionKind(currentDistribution);
-    } catch (error) {
-      updateOperationRef.current = false;
-      setUpdateState({ phase: 'error', source, update, message: toUpdateErrorMessage(error) });
-      return;
-    }
-
-    if (currentDistribution === 'portable') {
-      try {
-        await openReleaseForVersion(update.version);
-      } catch (error) {
-        setUpdateState({ phase: 'error', source, update, message: toUpdateErrorMessage(error) });
-      } finally {
-        updateOperationRef.current = false;
-      }
-      return;
-    }
-
-    if (updateState.phase === 'ready') {
-      if (!await confirmCloseWithDirtyFiles()) {
-        updateOperationRef.current = false;
-        return;
-      }
-      await installUpdate(source, update);
-      return;
-    }
-
-    if (!await confirmCloseWithDirtyFiles()) {
-      updateOperationRef.current = false;
-      return;
-    }
-    const approvedRevision = documentRevisionRef.current;
-    setUpdateState({
-      phase: 'downloading',
-      source,
-      update,
-      progress: { status: 'downloading', downloadedBytes: 0, percent: 0 },
-    });
-
-    try {
-      await downloadAppUpdate(update.update, (progress) => {
-        if (progress.status !== 'downloading') return;
-        setUpdateState({ phase: 'downloading', source, update, progress });
+      await messageDialog(translate(settings.locale, 'updateManualInstructions'), {
+        title: translate(settings.locale, 'updateAvailable'),
       });
-      if (documentRevisionRef.current !== approvedRevision && !await confirmCloseWithDirtyFiles()) {
-        updateOperationRef.current = false;
-        setUpdateState({ phase: 'ready', source, update });
-        return;
-      }
-      await installUpdate(source, update);
+      await openReleaseForVersion(update.version);
     } catch (error) {
-      updateOperationRef.current = false;
       setUpdateState({ phase: 'error', source, update, message: toUpdateErrorMessage(error) });
+    } finally {
+      updateOperationRef.current = false;
     }
-  }, [checkForUpdateManually, confirmCloseWithDirtyFiles, documentRevisionRef, installUpdate, updateState]);
+  }, [checkForUpdateManually, settings.locale, updateState]);
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
@@ -1977,40 +1969,41 @@ export function AppLayout() {
         return;
       }
       const mod = e.metaKey || e.ctrlKey;
-      if (!mod) return;
-      if (e.key === 'f' && !e.shiftKey && !e.altKey) {
+      if (!mod || e.isComposing || e.defaultPrevented) return;
+      const key = e.key.toLowerCase();
+      if (key === 'f' && !e.shiftKey && !e.altKey) {
         e.preventDefault();
         openFindPanel('find');
         return;
       }
-      if (e.key === 'h' && !e.shiftKey && !e.altKey) {
+      if (key === 'h' && !e.shiftKey && !e.altKey) {
         e.preventDefault();
         openFindPanel('replace');
         return;
       }
-      if (e.key === 'p' && e.shiftKey && !e.altKey) {
+      if (key === 'p' && e.shiftKey && !e.altKey) {
         e.preventDefault();
         setQuickOpenVisible(true);
         return;
       }
-      if (e.key === 'p' && !e.shiftKey && !e.altKey) {
+      if (key === 'p' && !e.shiftKey && !e.altKey) {
         e.preventDefault();
         void handleExportPdf();
         return;
       }
-      if (e.key === 's' && e.shiftKey && !e.altKey) { e.preventDefault(); handleSaveAs(); return; }
-      if (e.key === 's' && !e.shiftKey && !e.altKey) { e.preventDefault(); handleSave(); return; }
-      if (isEditableShortcutTarget(e.target)) return;
-      if (e.key === 'o' && !e.shiftKey && !e.altKey) { e.preventDefault(); handleOpen(); return; }
-      if (e.key === 'o' && e.shiftKey && !e.altKey) { e.preventDefault(); void handleOpenFolder(); return; }
-      if (e.key === 'n' && !e.shiftKey && !e.altKey) { e.preventDefault(); handleNewFile(); return; }
-      if (e.key === 'e' && e.shiftKey && !e.altKey) { e.preventDefault(); handleExportWord(); return; }
-      if (e.key === 's' && e.altKey && !e.shiftKey) { e.preventDefault(); handleToggleEditorMode(); return; }
-      if (e.key === 'p' && e.altKey && !e.shiftKey) { e.preventDefault(); handleToggleWordPreview(); return; }
-      if (e.key === 'm' && e.altKey && !e.shiftKey) { e.preventDefault(); handleToggleWechatPreview(); return; }
+      if (key === 's' && e.shiftKey && !e.altKey) { e.preventDefault(); handleSaveAs(); return; }
+      if (key === 's' && !e.shiftKey && !e.altKey) { e.preventDefault(); handleSave(); return; }
+      if (isEditableShortcutTarget(e.target) && !(e.target instanceof HTMLElement && e.target.closest('.editor-pane .cm-content'))) return;
+      if (key === 'o' && !e.shiftKey && !e.altKey) { e.preventDefault(); handleOpen(); return; }
+      if (key === 'o' && e.shiftKey && !e.altKey) { e.preventDefault(); void handleOpenFolder(); return; }
+      if (key === 'n' && !e.shiftKey && !e.altKey) { e.preventDefault(); handleNewFile(); return; }
+      if (key === 'e' && e.shiftKey && !e.altKey) { e.preventDefault(); handleExportWord(); return; }
+      if (key === 's' && e.altKey && !e.shiftKey) { e.preventDefault(); handleToggleEditorMode(); return; }
+      if (key === 'p' && e.altKey && !e.shiftKey) { e.preventDefault(); handleToggleWordPreview(); return; }
+      if (key === 'm' && e.altKey && !e.shiftKey) { e.preventDefault(); handleToggleWechatPreview(); return; }
       if (e.code === 'Backquote' && e.shiftKey && !e.altKey) { e.preventDefault(); handleCreateTerminal(); return; }
       if (e.code === 'Backquote' && !e.shiftKey && !e.altKey) { e.preventDefault(); handleToggleTerminal(); return; }
-      if (e.key === 'a' && e.shiftKey && !e.altKey) { e.preventDefault(); void setDocMode(docMode === 'flow' ? 'read' : 'flow'); return; }
+      if (key === 'a' && e.shiftKey && !e.altKey) { e.preventDefault(); void setDocMode(docMode === 'flow' ? 'read' : 'flow'); return; }
       if (e.key === ',' && !e.shiftKey && !e.altKey) {
         e.preventDefault();
         void preloadSettingsPage();
@@ -2413,13 +2406,22 @@ export function AppLayout() {
     }
   }, [effectiveAiWorkspaceRoot, forgetArtifact]);
 
+  const guardArtifactWrite = useCallback((path: string) => {
+    const tab = getOpenTabByPath(path);
+    if (!tab) return undefined;
+    if (tab.file.dirty || !tab.file.fingerprint) {
+      throw new Error('目标文稿有未保存修改或无法确认磁盘版本。请先保存或重新打开后再试。');
+    }
+    return tab.file.fingerprint;
+  }, [getOpenTabByPath]);
+
   const handleOverwriteArtifact = useCallback(async (record: ArtifactRecord) => {
     const targetPath = record.manifest.source.documentPath || file.path;
     if (!targetPath) {
       await messageDialog('未找到可覆盖的原文档。请先打开目标文档后再试。', { title: '覆盖原文' });
       return;
     }
-    if (file.dirty && targetPath.replace(/\\/g, '/') === file.path.replace(/\\/g, '/')) {
+    if (getOpenTabByPath(targetPath)?.file.dirty) {
       await messageDialog('当前文档有未保存改动。请先保存后再覆盖，避免覆盖掉你的手写修改。', { title: '覆盖原文' });
       return;
     }
@@ -2433,6 +2435,7 @@ export function AppLayout() {
       const { invoke } = await import('@tauri-apps/api/core');
       await invoke<string>('overwrite_artifact_to_document', {
         request: {
+          expectedFingerprint: guardArtifactWrite(targetPath),
           artifactPath: record.manifest.primaryFile,
           targetPath,
           workspaceRoot: effectiveAiWorkspaceRoot,
@@ -2445,7 +2448,7 @@ export function AppLayout() {
     } catch (error) {
       await messageDialog(String(error), { title: '覆盖失败' });
     }
-  }, [effectiveAiWorkspaceRoot, file.dirty, file.path, handleOpenPath]);
+  }, [effectiveAiWorkspaceRoot, file.path, getOpenTabByPath, guardArtifactWrite, handleOpenPath]);
 
   const handleUndoArtifactOverwrite = useCallback(async (record: ArtifactRecord) => {
     const targetPath = record.manifest.overwrite?.targetPath || record.manifest.source.documentPath || file.path;
@@ -2463,6 +2466,7 @@ export function AppLayout() {
       const { invoke } = await import('@tauri-apps/api/core');
       await invoke<string>('undo_artifact_overwrite', {
         request: {
+          expectedFingerprint: guardArtifactWrite(targetPath),
           artifactPath: record.manifest.primaryFile,
           targetPath,
           workspaceRoot: effectiveAiWorkspaceRoot,
@@ -2475,7 +2479,7 @@ export function AppLayout() {
     } catch (error) {
       await messageDialog(String(error), { title: '撤销失败' });
     }
-  }, [effectiveAiWorkspaceRoot, file.path, handleOpenPath]);
+  }, [effectiveAiWorkspaceRoot, file.path, guardArtifactWrite, handleOpenPath]);
 
   const handleOpenHtmlInBrowser = useCallback(async (path: string) => {
     if (!path) return;
@@ -2627,10 +2631,14 @@ export function AppLayout() {
         <div className="editor-empty-hint" aria-hidden="true">{t('editorEmptyHint')}</div>
       )}
       <Cm6MarkdownEditorPane
+        key={editorDocumentId}
+        documentId={editorDocumentId}
+        sessions={editorSessions}
         ref={editorCommandRef}
         mode={editorMode}
         source={file.content}
         onChange={handleContentChange}
+        resolvedHeadings={analysisCurrent ? markdownAnalysis.headings : undefined}
         headingScrollRequest={sourceHeadingScrollRequest}
         filePath={file.path}
         onScrollRatio={handleEditorScrollRatio}
@@ -2830,6 +2838,8 @@ export function AppLayout() {
           pdfExporting,
           onExportWord: handleExportWord,
           wordExporting,
+          onExportHtml: handleExportHtml,
+          htmlExporting,
           onOpenSettings: () => {
             void preloadSettingsPage();
             setSettingsVisible(true);
@@ -2885,7 +2895,7 @@ export function AppLayout() {
           dirtyPaths,
           agentChangedPaths: agentChangedPathsSet,
           width: workspacePanelWidth,
-          refreshKey: workspaceTreeVersion,
+          refreshKey: workspaceTreeVersion + documentPathsVersion,
           onRootChange: setWorkspaceRoot,
           onOpenFile: (path) => {
             void handleOpenPath(path).catch((error) => console.warn('Failed to open workspace file:', error));
@@ -3001,7 +3011,8 @@ export function AppLayout() {
       </Suspense>
       <AppLayoutOverlays
         findVisible={findVisible}
-        findFocusTarget={findFocusTarget}
+        findFocusTarget={findFocusRequest.target}
+        findFocusRequestId={findFocusRequest.id}
         source={file.content}
         readOnly={isDocx}
         onCloseFind={() => setFindVisible(false)}

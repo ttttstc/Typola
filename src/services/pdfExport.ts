@@ -7,6 +7,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { save } from '@tauri-apps/plugin-dialog';
 import { buildPdfHtmlDocument, exportFileName } from './pdfExportStyles';
 import { resolveDefaultExportPath, createExportFileName } from './exportPathService';
+import { embedExportImages } from './exportAssetResolver';
 import { markdownToExportHtml } from './markdownExportRenderer';
 
 export type PdfExportOptions = {
@@ -34,9 +35,9 @@ export function createPdfExportFileName(input: string): string {
  */
 async function renderExportHtml(options: PdfExportOptions): Promise<string> {
   const bodyHtml = await markdownToExportHtml(options.content, {
-    filePath: options.filePath,
+    imageMode: 'source',
   });
-  return buildPdfHtmlDocument(bodyHtml, options.fileName);
+  return embedExportImages(buildPdfHtmlDocument(bodyHtml, options.fileName), options.filePath);
 }
 
 /**

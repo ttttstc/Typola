@@ -376,6 +376,7 @@ struct ScannedArtifactFile {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct OverwriteArtifactRequest {
+    expected_fingerprint: Option<DocumentFingerprint>,
     artifact_path: String,
     target_path: String,
     workspace_root: Option<String>,
@@ -411,6 +412,7 @@ struct RenameDocumentRequest {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct WriteOpenedDocumentRequest {
+    expected_fingerprint: Option<DocumentFingerprint>,
     path: String,
     content: String,
     encoding: String,
@@ -418,7 +420,7 @@ struct WriteOpenedDocumentRequest {
     line_ending: String,
 }
 
-#[derive(Debug, Serialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 struct DocumentFingerprint {
     size: u64,
@@ -703,29 +705,104 @@ fn document_hash(bytes: &[u8]) -> String {
     format!("{hash:016x}")
 }
 
-fn document_fingerprint(path: &Path) -> Result<DocumentFingerprint, String> {
-    let metadata = std::fs::metadata(path)
-        .map_err(|error| format!("failed to stat document: {error}"))?;
-    let bytes = std::fs::read(path)
-        .map_err(|error| format!("failed to read document for fingerprint: {error}"))?;
+fn fingerprint(metadata: &std::fs::Metadata, bytes: &[u8]) -> DocumentFingerprint {
     let modified_at = metadata
         .modified()
         .ok()
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
         .map(|duration| duration.as_millis());
-    Ok(DocumentFingerprint {
-        size: metadata.len(),
+    DocumentFingerprint {
+        size: bytes.len() as u64,
         modified_at,
-        hash: document_hash(&bytes),
+        hash: document_hash(bytes),
+    }
+}
+
+fn document_fingerprint(path: &Path) -> Result<DocumentFingerprint, String> {
+    let bytes = std::fs::read(path).map_err(|error| format!("读取文稿失败：{error}"))?;
+    let metadata = path.metadata().map_err(|error| format!("读取文稿属性失败：{error}"))?;
+    Ok(fingerprint(&metadata, &bytes))
+}
+
+fn document_snapshot(path: &Path) -> Result<Vec<u8>, String> {
+    if !is_openable_document_path(path) {
+        return Err("unsupported document type".into());
+    }
+    let mut file = std::fs::File::open(path).map_err(|error| format!("打开文稿失败：{error}"))?;
+    let metadata = file.metadata().map_err(|error| format!("读取文稿属性失败：{error}"))?;
+    if !metadata.is_file() {
+        return Err("请选择普通文稿文件".into());
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(|error| format!("读取文稿失败：{error}"))?;
+    let header = serde_json::to_vec(&fingerprint(&metadata, &bytes)).map_err(|e| e.to_string())?;
+    let mut snapshot = Vec::with_capacity(4 + header.len() + bytes.len());
+    snapshot.extend_from_slice(&(header.len() as u32).to_le_bytes());
+    snapshot.extend_from_slice(&header);
+    snapshot.extend_from_slice(&bytes);
+    Ok(snapshot)
+}
+
+#[tauri::command]
+async fn read_opened_document_snapshot(path: String) -> Result<tauri::ipc::Response, String> {
+    tauri::async_runtime::spawn_blocking(move || document_snapshot(Path::new(&path)))
+        .await
+        .map_err(|e| e.to_string())?
+        .map(tauri::ipc::Response::new)
+}
+
+fn export_image_bytes(document: &Path, src: &str, allowed: impl Fn(&Path) -> bool) -> Result<Vec<u8>, String> {
+    const LIMIT: u64 = 32 * 1024 * 1024;
+    let document = document.canonicalize().map_err(|e| e.to_string())?;
+    if !document.is_file() || !is_openable_document_path(&document) || !allowed(&document) {
+        return Err("未授权读取文稿所在目录".into());
+    }
+    let dir = document.parent().ok_or("文稿缺少所在目录")?;
+    if src.starts_with(['/', '\\']) || src.contains(':') {
+        return Err("图片路径必须相对于文稿".into());
+    }
+    let path = dir.join(src).canonicalize().map_err(|e| e.to_string())?;
+    if !path.starts_with(dir) || !path.is_file() || !allowed(&path) {
+        return Err("图片必须位于文稿目录内".into());
+    }
+    let extension = path.extension().and_then(OsStr::to_str).unwrap_or("").to_ascii_lowercase();
+    let file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > LIMIT {
+        return Err("单张图片不能超过 32 MiB".into());
+    }
+    let valid = match extension.as_str() {
+        "png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "jpg" | "jpeg" => bytes.starts_with(b"\xff\xd8\xff"),
+        "gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
+        "webp" => bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"),
+        "bmp" => bytes.starts_with(b"BM"),
+        _ => false,
+    };
+    if !valid {
+        return Err("图片格式无法识别或与扩展名不符".into());
+    }
+    Ok(bytes)
+}
+
+#[tauri::command]
+async fn read_export_image(app: tauri::AppHandle, document_path: String, src: String) -> Result<tauri::ipc::Response, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let scope = app.asset_protocol_scope();
+        export_image_bytes(Path::new(&document_path), &src, |path| scope.is_allowed(path))
     })
+    .await
+    .map_err(|e| e.to_string())?
+    .map(tauri::ipc::Response::new)
 }
 
 fn normalize_line_endings(content: &str, line_ending: &str) -> String {
-    let normalized = content.replace("\r\n", "\n");
-    if line_ending == "CRLF" {
-        normalized.replace('\n', "\r\n")
-    } else {
-        normalized
+    let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
+    match line_ending {
+        "CRLF" => normalized.replace('\n', "\r\n"),
+        "CR" => normalized.replace('\n', "\r"),
+        _ => normalized,
     }
 }
 
@@ -796,7 +873,12 @@ fn sync_parent_directory(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_if_current(path, bytes, None)
+}
+
+fn write_if_current(path: &Path, bytes: &[u8], expected: Option<&DocumentFingerprint>) -> std::io::Result<()> {
     use std::fs::OpenOptions;
 
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
@@ -858,6 +940,14 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         return Err(error);
     }
 
+    static COMMIT: Mutex<()> = Mutex::new(());
+    let _guard = COMMIT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(expected) = expected {
+        if !document_fingerprint(path).is_ok_and(|current| current.size == expected.size && current.hash == expected.hash) {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(std::io::Error::other("DOCUMENT_CONFLICT"));
+        }
+    }
     let result = atomic_replace_file(&temp_path, path)
         .and_then(|()| sync_parent_directory(path));
     if result.is_err() {
@@ -888,22 +978,13 @@ async fn write_opened_document(request: WriteOpenedDocumentRequest) -> Result<Do
         }
 
         let bytes = encode_document(&request)?;
-        atomic_write(&path, &bytes)
-            .map_err(|error| format!("failed to atomically write document: {error}"))?;
+        write_if_current(&path, &bytes, request.expected_fingerprint.as_ref())
+            .map_err(|error| error.to_string())?;
         // 写后指纹:直接用刚写入的 bytes 算 hash+stat,不再整文件读回
         // (旧实现 document_fingerprint 会 fs::read 一遍刚写完的文件,大文档保存翻倍 IO)
         let metadata = std::fs::metadata(&path)
             .map_err(|error| format!("failed to stat document: {error}"))?;
-        let modified_at = metadata
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .map(|duration| duration.as_millis());
-        Ok(DocumentFingerprint {
-            size: metadata.len(),
-            modified_at,
-            hash: document_hash(&bytes),
-        })
+        Ok(fingerprint(&metadata, &bytes))
     })
     .await
     .map_err(|error| format!("write task failed: {error}"))?
@@ -1462,7 +1543,7 @@ fn update_manifest_overwrite(
     manifest_path: &Path,
     artifact_path: &Path,
     target_path: &Path,
-    backup_path: Option<&Path>,
+    backup: Option<(&Path, &str)>,
 ) -> Result<String, String> {
     let mut manifest = read_manifest_json(manifest_path);
     let now = SystemTime::now()
@@ -1475,8 +1556,9 @@ fn update_manifest_overwrite(
     manifest["primaryFile"] =
         serde_json::Value::String(artifact_path.to_string_lossy().to_string());
     manifest["updatedAt"] = serde_json::Value::String(now.clone());
-    if let Some(backup_path) = backup_path {
+    if let Some((backup_path, applied_hash)) = backup {
         manifest["overwrite"] = serde_json::json!({
+            "appliedHash": applied_hash,
             "targetPath": target_path.to_string_lossy().to_string(),
             "backupPath": backup_path.to_string_lossy().to_string(),
             "appliedAt": now,
@@ -1526,15 +1608,19 @@ fn overwrite_artifact_to_document(request: OverwriteArtifactRequest) -> Result<S
         .and_then(OsStr::to_str)
         .unwrap_or("document");
     let backup_path = unique_file_path(&backup_dir, &format!("{target_name}.bak"));
-    std::fs::copy(&target_path, &backup_path)
-        .map_err(|error| format!("failed to backup target document: {error}"))?;
-    std::fs::copy(&artifact_path, &target_path)
-        .map_err(|error| format!("failed to overwrite target document: {error}"))?;
+    let original = std::fs::read(&target_path).map_err(|e| e.to_string())?;
+    let current = fingerprint(&target_path.metadata().map_err(|e| e.to_string())?, &original);
+    if request.expected_fingerprint.is_some_and(|expected| expected.hash != current.hash) {
+        return Err("原文已在外部修改，请先重新核对。".into());
+    }
+    let replacement = std::fs::read(&artifact_path).map_err(|e| e.to_string())?;
+    write_if_current(&backup_path, &original, None).map_err(|e| e.to_string())?;
+    write_if_current(&target_path, &replacement, Some(&current)).map_err(|e| e.to_string())?;
     update_manifest_overwrite(
         &artifact_manifest_path(&artifact_path)?,
         &artifact_path,
         &target_path,
-        Some(&backup_path),
+        Some((&backup_path, &document_hash(&replacement))),
     )
 }
 
@@ -1576,8 +1662,16 @@ fn undo_artifact_overwrite(request: OverwriteArtifactRequest) -> Result<String, 
     if manifest_target != target_path {
         return Err("refused: undo target does not match the recorded overwrite target".into());
     }
-    std::fs::copy(&backup_path, &target_path)
-        .map_err(|error| format!("failed to restore backup: {error}"))?;
+    let current = document_fingerprint(&target_path)?;
+    let applied_hash = match manifest.pointer("/overwrite/appliedHash").and_then(|v| v.as_str()) {
+        Some(hash) => hash.to_owned(),
+        None => document_fingerprint(&artifact_path)?.hash,
+    };
+    if current.hash != applied_hash || request.expected_fingerprint.is_some_and(|expected| expected.hash != current.hash) {
+        return Err("覆盖后原文已修改，无法直接撤销。请先另存或核对备份。".into());
+    }
+    let backup = std::fs::read(&backup_path).map_err(|e| e.to_string())?;
+    write_if_current(&target_path, &backup, Some(&current)).map_err(|e| e.to_string())?;
     update_manifest_overwrite(&manifest_path, &artifact_path, &target_path, None)
 }
 
@@ -2245,6 +2339,8 @@ pub fn run() {
             open_path_external,
             read_first_level_openable,
             read_opened_document,
+            read_opened_document_snapshot,
+            read_export_image,
             stat_opened_document,
             write_opened_document,
             rename_opened_document,
@@ -3941,6 +4037,44 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_bytes_match_the_guard_and_external_changes_survive() {
+        let path = temp_path("snapshot.md");
+        let original = b"\xef\xbb\xbf# title\r\n";
+        std::fs::write(&path, original).unwrap();
+        let snapshot = document_snapshot(&path).unwrap();
+        let end = 4 + u32::from_le_bytes(snapshot[..4].try_into().unwrap()) as usize;
+        let expected: DocumentFingerprint = serde_json::from_slice(&snapshot[4..end]).unwrap();
+        assert_eq!(&snapshot[end..], original);
+        assert_eq!(expected.hash, document_hash(original));
+        assert_eq!(expected.size, original.len() as u64);
+        std::fs::write(&path, b"external").unwrap();
+        assert_eq!(write_if_current(&path, b"local", Some(&expected)).unwrap_err().to_string(), "DOCUMENT_CONFLICT");
+        assert_eq!(std::fs::read(&path).unwrap(), b"external");
+        std::fs::remove_file(&path).unwrap();
+        assert!(write_if_current(&path, b"local", Some(&expected)).is_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn export_image_checks_scope_content_and_containment() {
+        let root = temp_path("image-scope");
+        let dir = root.join("notes");
+        std::fs::create_dir_all(&dir).unwrap();
+        let doc = dir.join("note.md");
+        let png = include_bytes!("../icons/128x128.png");
+        std::fs::write(&doc, b"test").unwrap();
+        std::fs::write(dir.join("a.png"), png).unwrap();
+        std::fs::write(dir.join("invalid.png"), b"text").unwrap();
+        std::fs::write(root.join("outside.png"), png).unwrap();
+        assert_eq!(export_image_bytes(&doc, "./a.png", |_| true).unwrap(), png);
+        assert!(export_image_bytes(&doc, "./a.png", |_| false).is_err());
+        for src in ["invalid.png", "../outside.png", "file:///a.png", "https://example.org/a.png"] {
+            assert!(export_image_bytes(&doc, src, |_| true).is_err());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn write_opened_document_writes_supported_text_documents() {
         let path = temp_path("saved.html");
         std::fs::write(&path, b"before").unwrap();
@@ -3950,6 +4084,7 @@ mod tests {
             content: "<h1>after</h1>".into(),
             encoding: "UTF-8".into(),
             has_bom: false,
+            expected_fingerprint: None,
             line_ending: "LF".into(),
         }))
         .unwrap();
@@ -3968,6 +4103,7 @@ mod tests {
             content: "after".into(),
             encoding: "UTF-8".into(),
             has_bom: false,
+            expected_fingerprint: None,
             line_ending: "LF".into(),
         }))
         .unwrap_err();
@@ -3985,6 +4121,7 @@ mod tests {
                 content: "中文\n第二行".into(),
                 encoding: encoding.into(),
                 has_bom: false,
+                expected_fingerprint: None,
                 line_ending: "CRLF".into(),
             }))
             .unwrap();
@@ -4005,12 +4142,29 @@ mod tests {
             content: "第一行\n第二行".into(),
             encoding: "UTF-8".into(),
             has_bom: true,
+            expected_fingerprint: None,
             line_ending: "CRLF".into(),
         }))
         .unwrap();
         let bytes = std::fs::read(&path).unwrap();
         assert_eq!(&bytes[..3], &[0xef, 0xbb, 0xbf]);
         assert_eq!(String::from_utf8(bytes[3..].to_vec()).unwrap(), "第一行\r\n第二行");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn write_opened_document_preserves_cr_line_endings() {
+        let path = temp_path("saved-cr.md");
+        tauri::async_runtime::block_on(write_opened_document(WriteOpenedDocumentRequest {
+            path: path.to_string_lossy().to_string(),
+            content: "第一行\n第二行\n新增".into(),
+            encoding: "UTF-8".into(),
+            has_bom: false,
+            expected_fingerprint: None,
+            line_ending: "CR".into(),
+        }))
+        .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), "第一行\r第二行\r新增".as_bytes());
         let _ = std::fs::remove_file(path);
     }
 
@@ -4821,6 +4975,7 @@ mod tests {
             artifact_path: artifact.to_string_lossy().to_string(),
             target_path: target.to_string_lossy().to_string(),
             workspace_root: Some(workspace.to_string_lossy().to_string()),
+            expected_fingerprint: None,
             expected_document_path: Some(target.to_string_lossy().to_string()),
         })
         .unwrap();
@@ -4833,6 +4988,7 @@ mod tests {
             artifact_path: artifact.to_string_lossy().to_string(),
             target_path: target.to_string_lossy().to_string(),
             workspace_root: Some(workspace.to_string_lossy().to_string()),
+            expected_fingerprint: None,
             expected_document_path: Some(target.to_string_lossy().to_string()),
         })
         .unwrap();
@@ -4859,6 +5015,7 @@ mod tests {
             artifact_path: artifact.to_string_lossy().to_string(),
             target_path: target.to_string_lossy().to_string(),
             workspace_root: Some(workspace.to_string_lossy().to_string()),
+            expected_fingerprint: None,
             expected_document_path: None,
         });
 
@@ -4893,6 +5050,7 @@ mod tests {
             artifact_path: artifact.to_string_lossy().to_string(),
             target_path: target.to_string_lossy().to_string(),
             workspace_root: Some(workspace.to_string_lossy().to_string()),
+            expected_fingerprint: None,
             expected_document_path: Some(target.to_string_lossy().to_string()),
         })
         .unwrap();
@@ -4901,6 +5059,7 @@ mod tests {
             artifact_path: artifact.to_string_lossy().to_string(),
             target_path: other_target.to_string_lossy().to_string(),
             workspace_root: Some(workspace.to_string_lossy().to_string()),
+            expected_fingerprint: None,
             expected_document_path: Some(other_target.to_string_lossy().to_string()),
         });
 

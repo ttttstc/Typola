@@ -241,7 +241,7 @@ export function FloatingToc({
           </button>
         )}
         <nav className="floating-toc-list" aria-label={t('documentTocLabel')}>
-          {visibleItems.map(({ item, flatIndex }) => {
+          {panelVisible && visibleItems.map(({ item, flatIndex }) => {
             const hasSubtree = subtreeIndex.has(flatIndex);
             const isCollapsed = collapsed.has(flatIndex);
             const itemId = `toc-item-${item.id}`;
