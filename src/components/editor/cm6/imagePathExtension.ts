@@ -1,3 +1,4 @@
+import { materializeDocSource } from '../../../services/markdownAnalysisService';
 import { syntaxTree } from '@codemirror/language';
 import { StateField, type Extension } from '@codemirror/state';
 import { Decoration, EditorView, WidgetType } from '@codemirror/view';
@@ -59,6 +60,8 @@ function parseImageSource(raw: string): { alt: string; src: string } | null {
 }
 
 function build(state: EditorView['state']): ReturnType<typeof Decoration.set> {
+  const source = materializeDocSource(state);
+  if (!source.includes('![')) return Decoration.none;
   const ranges = [];
   // Do not synchronously force the parser to the end of a large document on
   // every keystroke. The current tree is enough to distinguish standard images;
@@ -75,7 +78,7 @@ function build(state: EditorView['state']): ReturnType<typeof Decoration.set> {
   });
 
   const imagePattern = /!\[([^\]]*)\]\(([^\n)]*)\)/gu;
-  for (const match of state.doc.toString().matchAll(imagePattern)) {
+  for (const match of source.matchAll(imagePattern)) {
     const from = match.index ?? 0;
     const to = from + match[0].length;
     if (standardImages.some((range) => range.from === from && range.to === to)) continue;

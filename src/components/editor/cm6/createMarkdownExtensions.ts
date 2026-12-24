@@ -5,6 +5,7 @@ import { EditorState, Prec, type Extension } from '@codemirror/state';
 import { EditorView, keymap } from '@codemirror/view';
 import { recordCm6InputToPaint } from '../../../perf/index';
 import type { FormatAction } from '../../EditorContextMenu';
+import { redoWithInputCursor } from './historyNavigation';
 
 type CreateMarkdownExtensionsOptions = {
   fontFamily: string;
@@ -19,6 +20,11 @@ type CreateMarkdownExtensionsOptions = {
 
 export function createMarkdownExtensions(options: CreateMarkdownExtensionsOptions): Extension[] {
   const extensions: Extension[] = [markdown({ base: markdownLanguage })];
+
+  extensions.push(Prec.highest(keymap.of([
+    { key: 'Mod-y', run: redoWithInputCursor, preventDefault: true },
+    { key: 'Mod-Shift-z', run: redoWithInputCursor, preventDefault: true },
+  ])));
 
   // Typora 行为:在已有选区内按下并拖动 = 重新选择,而不是拖放移动/复制文字。
   // CM6 默认链路:mousedown 不阻止默认 → 选区内拖动启动原生 dragstart →
@@ -106,7 +112,7 @@ export function createMarkdownExtensions(options: CreateMarkdownExtensionsOption
   if (options.onFormat) {
     const headingKey = (level: 1 | 2 | 3 | 4 | 5 | 6) =>
       ({ key: `${navigator.platform.includes('Mac') ? 'Mod-Alt' : 'Ctrl'}-${level}`, preventDefault: true, run: () => options.onFormat?.({ type: 'heading', level }) ?? false });
-    extensions.push(keymap.of([
+    extensions.push(Prec.high(keymap.of([
       { key: 'Mod-b', preventDefault: true, run: () => options.onFormat?.({ type: 'bold' }) ?? false },
       { key: 'Mod-i', preventDefault: true, run: () => options.onFormat?.({ type: 'italic' }) ?? false },
       { key: 'Mod-Shift-7', preventDefault: true, run: () => options.onFormat?.({ type: 'ol' }) ?? false },
@@ -127,7 +133,7 @@ export function createMarkdownExtensions(options: CreateMarkdownExtensionsOption
       // 提升标题等级(Ctrl/Cmd+=)、降低标题等级(Ctrl/Cmd+-),Typora 惯例
       { key: 'Mod-=', preventDefault: true, run: () => options.onFormat?.({ type: 'heading-up' }) ?? false },
       { key: 'Mod--', preventDefault: true, run: () => options.onFormat?.({ type: 'heading-down' }) ?? false },
-    ]));
+    ])));
   }
 
   extensions.push(

@@ -1,3 +1,4 @@
+import { materializeDocSource } from '../../../services/markdownAnalysisService';
 import { StateField, type Extension } from '@codemirror/state';
 import { Decoration, EditorView, WidgetType } from '@codemirror/view';
 import { collectCodeRanges, collectRawHtmlRanges, isContainedByRange } from './markdownSyntaxRanges';
@@ -28,7 +29,8 @@ function selectionIntersects(selection: EditorView['state']['selection']['ranges
 }
 
 function build(state: EditorView['state']) {
-  const source = state.doc.toString();
+  const source = materializeDocSource(state);
+  if (!source.includes('==')) return Decoration.none;
   const excludedRanges = [...collectCodeRanges(state), ...collectRawHtmlRanges(state)];
   const ranges = [];
   for (const match of source.matchAll(/==([^=\n]+)==/gu)) {

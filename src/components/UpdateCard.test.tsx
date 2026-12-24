@@ -37,7 +37,7 @@ describe('UpdateCard', () => {
     const { host, root } = render({ phase: 'available', source: 'auto', update: available });
     expect(host.textContent).toContain('发现新版本');
     expect(host.textContent).toContain('v2.0.6');
-    expect(host.querySelector('button')?.getAttribute('aria-label')).toBe('更新并重启');
+    expect(host.querySelector('button')?.getAttribute('aria-label')).toBe('下载新版本');
     act(() => root.unmount());
   });
 
@@ -50,18 +50,6 @@ describe('UpdateCard', () => {
     expect(ignoreButton).toBeDefined();
     act(() => ignoreButton?.click());
     expect(onIgnore).toHaveBeenCalledTimes(1);
-    act(() => root.unmount());
-  });
-
-  it('shows progress and disables duplicate clicks while downloading', () => {
-    const { host, root } = render({
-      phase: 'downloading',
-      source: 'manual',
-      update: available,
-      progress: { status: 'downloading', downloadedBytes: 50, totalBytes: 100, percent: 50 },
-    });
-    expect(host.textContent).toContain('50%');
-    expect(host.querySelector('button')?.disabled).toBe(true);
     act(() => root.unmount());
   });
 

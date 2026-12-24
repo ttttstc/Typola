@@ -1,3 +1,5 @@
+import { detectFrontmatter } from './markdownAnalysisService';
+
 export type SearchOptions = {
   caseSensitive: boolean;
   wholeWord: boolean;
@@ -41,17 +43,12 @@ export function findSearchMatches(source: string, query: string, options: Search
 
   const matches: SearchMatch[] = [];
   const frontmatter = detectFrontmatter(source);
-  let match: RegExpExecArray | null;
-  while ((match = regex.exec(source)) !== null) {
+  for (const match of source.matchAll(regex)) {
     const text = match[0];
-    if (text.length === 0) {
-      regex.lastIndex += 1;
-      continue;
-    }
+    if (text.length === 0) continue;
     if ((!frontmatter || match.index >= frontmatter.to) && (!options.wholeWord || isWholeWordMatch(source, match.index, text.length))) {
       matches.push({ index: match.index, length: text.length, text });
     }
-    if (matches.length >= 5000) break;
   }
   return matches;
 }
@@ -94,16 +91,12 @@ export function getSearchMatchOccurrenceIndex(
   if (!regex) return 0;
 
   let count = 0;
-  let exec: RegExpExecArray | null;
-  while ((exec = regex.exec(source)) !== null) {
+  const start = detectFrontmatter(source)?.to ?? 0;
+  for (const exec of source.matchAll(regex)) {
     if (exec.index >= match.index) break;
-    if (exec[0].length === 0) {
-      regex.lastIndex += 1;
-      continue;
-    }
+    if (exec.index < start || !exec[0].length) continue;
     if (options.wholeWord && !isWholeWordMatch(source, exec.index, exec[0].length)) continue;
     count += 1;
   }
   return count;
 }
-import { detectFrontmatter } from './markdownAnalysisService';

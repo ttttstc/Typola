@@ -1,3 +1,4 @@
+import { materializeDocSource } from '../../../services/markdownAnalysisService';
 import { syntaxTree } from '@codemirror/language';
 import type { EditorState } from '@codemirror/state';
 
@@ -36,6 +37,18 @@ export function collectSyntaxRanges(state: EditorState, names: ReadonlySet<strin
     },
   });
   return ranges;
+}
+
+// resolve 保留外层 Markdown 围栏，避免嵌入语言的语法树遮住 FencedCode。
+export function inCode(state: EditorState, pos: number): boolean {
+  const tree = syntaxTree(state);
+  if (tree.length && pos >= tree.length) return true;
+  let node = tree.resolve(pos, 1);
+  for (;;) {
+    if (CODE_NODE_NAMES.has(node.name)) return true;
+    if (!node.parent) return false;
+    node = node.parent;
+  }
 }
 
 export function collectCodeRanges(state: EditorState): SourceRange[] {
@@ -103,7 +116,7 @@ function scanRawHtmlFragment(source: string, from: number, to: number): RawHtmlR
  * examples in code remain literal source instead of becoming widgets.
  */
 export function collectRawHtmlRanges(state: EditorState): RawHtmlRange[] {
-  const source = state.doc.toString();
+  const source = materializeDocSource(state);
   const ranges: RawHtmlRange[] = [];
   const openTags: Array<{ name: string; from: number; block: boolean }> = [];
 

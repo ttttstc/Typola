@@ -43,12 +43,22 @@ describe('FindReplacePanel', () => {
     host.remove();
   });
 
+  it('查找面板已打开时切到替换会展开并聚焦第二行', async () => {
+    const props = { visible: true, focusRequestId: 0, source, readOnly: false, onClose, onNavigate, onReplace: vi.fn() };
+    act(() => root.render(<FindReplacePanel {...props} focusTarget="find" />));
+    expect(host.querySelectorAll('.find-input')).toHaveLength(1);
+    act(() => root.render(<FindReplacePanel {...props} focusTarget="replace" />));
+    await act(async () => { await wait(65); });
+    expect(document.activeElement).toBe(host.querySelectorAll('.find-input')[1]);
+  });
+
   function renderPanel() {
     act(() => {
       root.render(
         <FindReplacePanel
           visible={false}
           focusTarget="replace"
+          focusRequestId={0}
           source={source}
           readOnly={false}
           onClose={onClose}
@@ -62,6 +72,7 @@ describe('FindReplacePanel', () => {
         <FindReplacePanel
           visible
           focusTarget="replace"
+          focusRequestId={0}
           source={source}
           readOnly={false}
           onClose={onClose}
@@ -72,6 +83,7 @@ describe('FindReplacePanel', () => {
               <FindReplacePanel
                 visible
                 focusTarget="replace"
+                focusRequestId={0}
                 source={source}
                 readOnly={false}
                 onClose={onClose}
@@ -128,6 +140,7 @@ describe('FindReplacePanel', () => {
         <FindReplacePanel
           visible
           focusTarget="replace"
+          focusRequestId={0}
           source={source}
           readOnly={false}
           onClose={onClose}

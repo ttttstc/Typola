@@ -1,11 +1,12 @@
 import { EditorView } from '@codemirror/view';
+import { isolateHistory } from '@codemirror/commands';
 import { syntaxTree } from '@codemirror/language';
 import type { EditorState } from '@codemirror/state';
 import type { FormatAction, HeadingLevel } from '../../components/EditorContextMenu';
 import { applyTableFormat } from './tableFormatService';
 import { pasteTableData } from '../../components/editor/cm6/table/tableCommands';
 import { convertHtmlPasteToMarkdown } from '../htmlPasteService';
-import { findMarkdownLinkAt } from '../markdownAnalysisService';
+import { findMarkdownLinkAt, markdownParser } from '../markdownAnalysisService';
 import type { Cm6EditRequest } from '../../components/editor/cm6/Cm6EditPopover';
 
 type CapturedFormat = { bold: boolean; italic: boolean; strike: boolean; code: boolean; prefix: string | null };
@@ -144,9 +145,10 @@ function wrapInline(
         { from: to - close.length, to, insert: '' },
       ],
       selection: {
-        anchor: Math.max(from, sel.from - open.length),
-        head: Math.max(from, sel.to - open.length),
+        anchor: Math.max(from, sel.anchor - open.length),
+        head: Math.max(from, sel.head - open.length),
       },
+      annotations: isolateHistory.of('full'),
     });
     view.focus();
     return;
@@ -156,12 +158,14 @@ function wrapInline(
     view.dispatch({
       changes: { from: sel.from, insert },
       selection: { anchor: sel.from + open.length, head: sel.from + open.length + placeholder.length },
+      annotations: isolateHistory.of('full'),
     });
   } else {
     const text = view.state.sliceDoc(sel.from, sel.to);
     view.dispatch({
       changes: { from: sel.from, to: sel.to, insert: `${open}${text}${close}` },
-      selection: { anchor: sel.from + open.length, head: sel.to + open.length },
+      selection: { anchor: sel.anchor + open.length, head: sel.head + open.length },
+      annotations: isolateHistory.of('full'),
     });
   }
   view.focus();
@@ -176,27 +180,43 @@ function findInlineMarkerRange(
   close: string,
 ): { from: number; to: number } | null {
   const doc = view.state.doc;
-  if (
-    from >= open.length
-    && to + close.length <= doc.length
-    && view.state.sliceDoc(from - open.length, from) === open
-    && view.state.sliceDoc(to, to + close.length) === close
-  ) {
+  const line = doc.lineAt(from);
+  const nodeName = open === '**' ? 'StrongEmphasis' : open === '*' ? 'Emphasis'
+    : open === '~~' ? 'Strikethrough' : open === '`' ? 'InlineCode' : null;
+  if (nodeName) {
+    // 只移除同一语法节点的成对标记，不能把左右两个独立样式拼接起来。
+    const tree = syntaxTree(view.state);
+    const local = tree.length < to || !tree.length;
+    const offset = local ? line.from : 0;
+    const parsed = local ? markdownParser.parse(doc.sliceString(offset, doc.lineAt(to).to)) : tree;
+    let node = parsed.resolveInner(from - offset, 1);
+    for (;;) {
+      const start = offset + node.from;
+      const end = offset + node.to;
+      if (node.name === nodeName && from >= start + open.length && to <= end - close.length
+        && (from === to || (from === start + open.length && to === end - close.length))
+        && doc.sliceString(start, start + open.length) === open
+        && (nodeName !== 'InlineCode' || node.firstChild?.to === node.from + 1)) {
+        return { from: start, to: end };
+      }
+      if (!node.parent) return null;
+      node = node.parent;
+    }
+  }
+  if (from !== to && from >= open.length && to + close.length <= doc.length
+    && doc.sliceString(from - open.length, from) === open
+    && doc.sliceString(to, to + close.length) === close) {
     return { from: from - open.length, to: to + close.length };
   }
   if (from !== to) return null;
-
-  const line = doc.lineAt(from);
-  const before = view.state.sliceDoc(line.from, from);
-  const after = view.state.sliceDoc(from, line.to);
-  const openIndex = before.lastIndexOf(open);
-  const closeIndex = after.indexOf(close);
-  if (openIndex === -1 || closeIndex === -1) return null;
-
-  return {
-    from: line.from + openIndex,
-    to: from + closeIndex + close.length,
-  };
+  let start = line.text.indexOf(open);
+  while (start >= 0 && line.from + start + open.length <= from) {
+    const end = line.text.indexOf(close, start + open.length);
+    if (end < 0) break;
+    if (line.from + end >= from) return { from: line.from + start, to: line.from + end + close.length };
+    start = line.text.indexOf(open, end + close.length);
+  }
+  return null;
 }
 
 function wrapLink(view: EditorView): void {
@@ -206,12 +226,14 @@ function wrapLink(view: EditorView): void {
     view.dispatch({
       changes: { from: sel.from, insert },
       selection: { anchor: sel.from + 1, head: sel.from + 5 },
+      annotations: isolateHistory.of('full'),
     });
   } else {
     const text = view.state.sliceDoc(sel.from, sel.to);
     view.dispatch({
       changes: { from: sel.from, to: sel.to, insert: `[${text}](https://)` },
-      selection: { anchor: sel.from + 1, head: sel.to + 1 },
+      selection: { anchor: sel.anchor + 1, head: sel.head + 1 },
+      annotations: isolateHistory.of('full'),
     });
   }
   view.focus();
@@ -219,12 +241,7 @@ function wrapLink(view: EditorView): void {
 
 type BlockKind = 'quote' | 'ul' | 'ol' | 'task';
 
-const BLOCK_PREFIXES: Record<BlockKind, RegExp> = {
-  quote: /^>\s/,
-  ul: /^[-*]\s/,
-  ol: /^\d+\.\s/,
-  task: /^[-*]\s\[\s\]\s/,
-};
+const listMarker = /^(?:[-*+]|\d+[.)])[ \t]+(?:\[[ xX]\](?:[ \t]+|$))?/u;
 
 const BLOCK_INSERT: Record<BlockKind, string> = {
   quote: '> ',
@@ -233,57 +250,36 @@ const BLOCK_INSERT: Record<BlockKind, string> = {
   task: '- [ ] ',
 };
 
-// 对选区跨越的每一行,根据当前行首 prefix 决定「切换 / 清除 / 添加」:
-// 1) 所有行都有同类 prefix → 整段清除(回到正文)
-// 2) 部分行有 prefix → 全部统一成该 prefix
-// 3) 都没有 → 全部添加
+function selectedLines({ state }: EditorView) {
+  const { from, to } = state.selection.main;
+  return {
+    fromLine: state.doc.lineAt(from),
+    toLine: state.doc.lineAt(Math.max(from, to - 1)),
+  };
+}
+
 function toggleLinePrefix(view: EditorView, kind: BlockKind): void {
-  const sel = view.state.selection.main;
-  const fromLine = view.state.doc.lineAt(sel.from);
-  const toLine = sel.to <= fromLine.to && sel.from === fromLine.from
-    ? fromLine
-    : view.state.doc.lineAt(sel.to);
-  const start = fromLine.number;
-  const end = toLine.number;
-  const prefixRe = BLOCK_PREFIXES[kind];
-  const insert = BLOCK_INSERT[kind];
-
+  const { fromLine, toLine } = selectedLines(view);
   const lines = [];
-  for (let n = start; n <= end; n += 1) {
+  for (let n = fromLine.number; n <= toLine.number; n++) {
     const line = view.state.doc.line(n);
-    lines.push({ from: line.from, text: view.state.sliceDoc(line.from, line.to) });
+    const indent = line.text.match(/^[ \t]*/u)![0].length;
+    const body = line.text.slice(indent);
+    const prefix = (kind === 'quote' ? /^> ?/u : listMarker).exec(body)?.[0] ?? '';
+    const current = !prefix ? null : kind === 'quote' ? 'quote'
+      : prefix.includes('[') ? 'task' : /^\d/u.test(prefix) ? 'ol' : 'ul';
+    lines.push({ from: line.from + indent, prefix, current });
   }
-
-  const allHave = lines.length > 0 && lines.every((l) => prefixRe.test(l.text));
-  const someHave = lines.some((l) => prefixRe.test(l.text));
-
-  // 选区起点位置(选区在原行内时,清除 prefix 后要保持光标逻辑位置)
-  const changes = [];
-  for (const { from, text } of lines) {
-    if (allHave) {
-      const m = text.match(prefixRe);
-      if (m) changes.push({ from, to: from + m[0].length, insert: '' });
-    } else if (someHave) {
-      const m = text.match(prefixRe);
-      if (m) {
-        changes.push({ from, to: from + m[0].length, insert });
-      } else {
-        changes.push({ from, insert });
-      }
-    } else {
-      changes.push({ from, insert });
-    }
-  }
+  // 混合选区只转换不同类型的行，保留已有任务的勾选状态。
+  const remove = lines.every(line => line.current === kind);
+  const changes = lines.filter(line => remove || line.current !== kind)
+    .map(({ from, prefix }) => ({ from, to: from + prefix.length, insert: remove ? '' : BLOCK_INSERT[kind] }));
   view.dispatch({ changes });
   view.focus();
 }
 
 function setHeadingPrefix(view: EditorView, level: HeadingLevel): void {
-  const sel = view.state.selection.main;
-  const fromLine = view.state.doc.lineAt(sel.from);
-  const toLine = sel.to <= fromLine.to && sel.from === fromLine.from
-    ? fromLine
-    : view.state.doc.lineAt(sel.to);
+  const { fromLine, toLine } = selectedLines(view);
   const start = fromLine.number;
   const end = toLine.number;
   const targetPrefix = level === 0 ? '' : '#'.repeat(level) + ' ';
@@ -313,11 +309,7 @@ function setHeadingPrefix(view: EditorView, level: HeadingLevel): void {
 // 提升标题等级(Typora Ctrl+=):H2-H6 → 升一级;正文行 → H2;H1 保持。
 // 降低标题等级(Typora Ctrl+-):H1 → 回正文;H2-H5 → 降一级;H6/正文保持。
 function changeHeadingLevel(view: EditorView, upgrade: boolean): void {
-  const sel = view.state.selection.main;
-  const fromLine = view.state.doc.lineAt(sel.from);
-  const toLine = sel.to <= fromLine.to && sel.from === fromLine.from
-    ? fromLine
-    : view.state.doc.lineAt(sel.to);
+  const { fromLine, toLine } = selectedLines(view);
   const headingRe = /^(#{1,6})\s/;
   const changes = [];
   for (let n = fromLine.number; n <= toLine.number; n += 1) {
@@ -346,18 +338,23 @@ function changeHeadingLevel(view: EditorView, upgrade: boolean): void {
 
 function wrapCodeBlock(view: EditorView): void {
   const sel = view.state.selection.main;
-  if (sel.empty) {
-    const insert = '\n```\n代码\n```\n';
-    view.dispatch({
-      changes: { from: sel.from, insert },
-      selection: { anchor: sel.from + 5, head: sel.from + 7 },
-    });
-  } else {
-    const text = view.state.sliceDoc(sel.from, sel.to);
-    view.dispatch({
-      changes: { from: sel.from, to: sel.to, insert: `\n\`\`\`\n${text}\n\`\`\`\n` },
-    });
-  }
+  const text = sel.empty ? '代码' : view.state.sliceDoc(sel.from, sel.to);
+  let size = 3;
+  for (const match of text.matchAll(/^ {0,3}(`+)/gmu)) size = Math.max(size, match[1].length + 1);
+  const fence = '`'.repeat(size);
+  wrapFence(view, fence, text);
+}
+
+function wrapFence(view: EditorView, fence: string, text: string): void {
+  const sel = view.state.selection.main;
+  const start = sel.from + fence.length + 2;
+  view.dispatch({
+    changes: { from: sel.from, to: sel.to, insert: '\n' + fence + '\n' + text + '\n' + fence + '\n' },
+    selection: sel.anchor > sel.head
+      ? { anchor: start + text.length, head: start }
+      : { anchor: start, head: start + text.length },
+    annotations: isolateHistory.of('full'),
+  });
   view.focus();
 }
 
@@ -373,33 +370,26 @@ function insertHorizontalRule(view: EditorView): void {
 
 function insertMathBlock(view: EditorView): void {
   const sel = view.state.selection.main;
-  const insert = '\n$$\n\n$$\n';
-  view.dispatch({
-    changes: { from: sel.from, insert },
-    // 光标落在两个 $$ 围栏之间的空行,直接输入公式体
-    selection: { anchor: sel.from + 4 },
-  });
-  view.focus();
+  wrapFence(view, '$$', view.state.sliceDoc(sel.from, sel.to));
 }
 
 function changeQuoteLevel(view: EditorView, upgrade: boolean): void {
-  const selection = view.state.selection.main;
-  const first = view.state.doc.lineAt(selection.from).number;
-  const last = view.state.doc.lineAt(selection.to).number;
+  const { fromLine, toLine } = selectedLines(view);
   const changes = [];
-  for (let number = first; number <= last; number += 1) {
+  for (let number = fromLine.number; number <= toLine.number; number += 1) {
     const line = view.state.doc.line(number);
     const text = view.state.sliceDoc(line.from, line.to);
     const indent = text.match(/^[ \t]*/)?.[0] ?? '';
     const rest = text.slice(indent.length);
     const match = rest.match(/^(?:> ?)+/);
     const depth = match ? (match[0].match(/>/g)?.length ?? 0) : 0;
-    const body = rest.slice(match?.[0].length ?? 0);
     const nextDepth = upgrade ? depth + 1 : Math.max(0, depth - 1);
+    if (nextDepth === depth) continue;
+    const from = line.from + indent.length;
     changes.push({
-      from: line.from,
-      to: line.to,
-      insert: nextDepth === 0 ? `${indent}${body}` : `${indent}${'>'.repeat(nextDepth)} ${body}`,
+      from,
+      to: from + (match?.[0].length ?? 0),
+      insert: nextDepth === 0 ? '' : '>'.repeat(nextDepth) + ' ',
     });
   }
   view.dispatch({ changes });

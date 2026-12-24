@@ -54,11 +54,11 @@ describe('AboutSection', () => {
     });
 
     expect(host.textContent).toContain('发现新版本 2.0.6');
-    expect(host.textContent).toContain('更新并重启');
+    expect(host.textContent).toContain('前往下载更新');
     expect(host.textContent).toContain('忽略此版本');
 
     const applyButton = Array.from(host.querySelectorAll<HTMLButtonElement>('button'))
-      .find((button) => button.textContent?.includes('更新并重启'));
+      .find((button) => button.textContent?.includes('前往下载更新'));
     await act(async () => applyButton?.click());
     expect(onUpdateAction).toHaveBeenCalledTimes(1);
 

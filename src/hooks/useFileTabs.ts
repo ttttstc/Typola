@@ -22,10 +22,9 @@ export type DocumentChangeIntent = {
   targetPath?: string;
 };
 
-type SaveSnapshot = {
-  tabId: string;
-  file: OpenedFile;
+type DocumentTab = OpenFileTab & {
   revision: number;
+  conflict?: { path: string; ts: number; fingerprint?: DocumentFingerprint };
 };
 
 type SelfWriteState = {
@@ -58,13 +57,14 @@ type UseFileTabsOptions = {
 
 type UseFileTabsResult = {
   file: OpenedFile;
-  setFile: Dispatch<SetStateAction<OpenedFile>>;
+  editorDocumentId: string;
+  documentPathsVersion: number;
+  getOpenTabByPath: (path: string) => OpenFileTab | undefined;
   openTabs: OpenFileTab[];
   activeTabId: string;
   fileRef: MutableRefObject<OpenedFile>;
   documentRevisionRef: MutableRefObject<number>;
   lastSelfWriteRef: MutableRefObject<SelfWriteState>;
-  autoSaveFailureRef: MutableRefObject<{ key: string; count: number; suspended: boolean }>;
   dirtyPaths: Set<string>;
   saveVisualState: SaveVisualState;
   shouldShowTabbar: boolean;
@@ -89,8 +89,8 @@ type UseFileTabsResult = {
   handleSaveAs: () => Promise<void>;
   handleContentChange: (value: string, origin?: 'table-format') => void;
   handleViewDiff: () => Promise<void>;
-  handleAcceptExternal: () => Promise<void>;
-  handleKeepMine: () => void;
+  handleAcceptExternal: () => Promise<boolean>;
+  handleKeepMine: () => Promise<void>;
 };
 
 function sameDocumentPath(a: string, b: string): boolean {
@@ -107,8 +107,12 @@ function documentPathKey(path: string): string {
   return PATH_KEY_CASE_INSENSITIVE ? normalized.toLowerCase() : normalized;
 }
 
-function fileTabId(file: OpenedFile, fallback = ''): string {
-  return file.path || fallback || `untitled-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+function createTab(file: OpenedFile): DocumentTab {
+  return { id: crypto.randomUUID(), file, revision: 0 };
+}
+
+function sameFingerprint(a?: DocumentFingerprint, b?: DocumentFingerprint): boolean {
+  return !!a && !!b && a.size === b.size && a.hash === b.hash;
 }
 
 function fileTypeForName(name: string): OpenedFile['fileType'] {
@@ -116,6 +120,12 @@ function fileTypeForName(name: string): OpenedFile['fileType'] {
   if (ext === 'docx') return 'docx';
   if (ext === 'html' || ext === 'htm') return 'html';
   return 'markdown';
+}
+
+function autoSaveFailureMessage(count: number): string {
+  return count >= 3
+    ? '自动保存失败，已暂停本次内容的自动重试，请手动保存或继续编辑后再试。'
+    : `自动保存失败（${count}/3），稍后将自动重试。`;
 }
 
 function dirname(path: string): string {
@@ -137,9 +147,6 @@ async function allowAssetDirectoryForPath(path: string): Promise<void> {
   }
 }
 
-/**
- * Owns AppLayout's document/tab lifecycle without changing the existing file behaviors.
- */
 export function useFileTabs({
   defaultEncoding,
   autoSaveEnabled,
@@ -156,34 +163,37 @@ export function useFileTabs({
   extractToc,
   beforeDocumentChangeRef,
 }: UseFileTabsOptions): UseFileTabsResult {
-  const fileRef = useRef<OpenedFile>(createEmptyFile());
+  // 空白页先拥有编辑器身份，首次编辑再把同一份文稿放入标签栏。
+  const [documentPathsVersion, setDocumentPathsVersion] = useState(0);
+  const [session, setSession] = useState(() => ({
+    tabs: [] as DocumentTab[],
+    active: createTab(createEmptyFile()),
+  }));
+  const sessionRef = useRef(session);
+  const { active, tabs: openTabs } = session;
+  const { file, id: editorDocumentId } = active;
+  const activeTabId = openTabs.length ? editorDocumentId : '';
+  const externalChangeConflict = active.conflict ?? null;
+  const fileRef = useRef(file);
   const documentRevisionRef = useRef(0);
-  const tabRevisionsRef = useRef(new Map<string, number>());
-  const openTabsRef = useRef<OpenFileTab[]>([]);
-  const activeTabIdRef = useRef('');
   const defaultEncodingRef = useRef(defaultEncoding);
-  const autoSaveFailureRef = useRef({ key: '', count: 0, suspended: false });
+  const autoSaveFailuresRef = useRef(new Map<string, { revision: number; count: number }>());
   const lastSelfWriteRef = useRef<SelfWriteState>({ path: '', at: 0 });
   const saveQueuesRef = useRef(new Map<string, Promise<void>>());
-  const pendingSelfWritesRef = useRef(new Map<string, number>());
-  const tabSwitchRequestRef = useRef(0);
+  const saveTargetsRef = useRef(new Set<string>());
+  const renameReservationsRef = useRef(new Map<string, Promise<string | undefined>>());
   const [saveVisualState, setSaveVisualState] = useState<SaveVisualState>('idle');
   const saveVisualTimerRef = useRef<number | null>(null);
-  const dirtyFilesRef = useRef(false);
   const untitledCounterRef = useRef(1);
   const windowCloseInProgressRef = useRef(false);
   const unsavedResolverRef = useRef<((decision: UnsavedDecision) => void) | null>(null);
 
-  const [file, setFile] = useState<OpenedFile>(createEmptyFile());
-  const [openTabs, setOpenTabs] = useState<OpenFileTab[]>([]);
-  const [activeTabId, setActiveTabId] = useState('');
   const [unsavedDialog, setUnsavedDialog] = useState<{
     message: string;
     allowSaveAll?: boolean;
     allowDiscardAll?: boolean;
   } | null>(null);
   const [renameDialog, setRenameDialog] = useState<{ tabId: string; name: string; error?: string } | null>(null);
-  const [externalChangeConflict, setExternalChangeConflict] = useState<{ path: string; ts: number } | null>(null);
   const [diffPreview, setDiffPreview] = useState<DiffPreview>(null);
 
   const canChangeDocument = useCallback(async (intent: DocumentChangeIntent) => {
@@ -192,28 +202,29 @@ export function useFileTabs({
     return beforeDocumentChangeRef ? beforeDocumentChangeRef.current(intent) : true;
   }, [beforeDocumentChangeRef]);
 
-  useEffect(() => {
-    fileRef.current = file;
-  }, [file]);
+  const getTab = useCallback((id: string) => {
+    const { active, tabs } = sessionRef.current;
+    return active.id === id ? active : tabs.find((tab) => tab.id === id);
+  }, []);
 
-  useEffect(() => {
-    openTabsRef.current = openTabs;
-  }, [openTabs]);
+  const getOpenTabByPath = useCallback((path: string) => (
+    sessionRef.current.tabs.find((tab) => !!path && sameDocumentPath(path, tab.file.path))
+  ), []);
 
-  useEffect(() => {
-    activeTabIdRef.current = activeTabId;
-  }, [activeTabId]);
+  const publish = useCallback((tabs: DocumentTab[], active: DocumentTab) => {
+    if (sessionRef.current.active !== active) setDiffPreview(null);
+    const next = { tabs, active };
+    sessionRef.current = next;
+    fileRef.current = active.file;
+    documentRevisionRef.current = active.revision;
+    setSession(next);
+  }, []);
 
-  useEffect(() => {
-    dirtyFilesRef.current = file.dirty || openTabs.some((candidate) => candidate.file.dirty);
-  }, [file.dirty, openTabs]);
-
-  useEffect(() => {
-    if (!activeTabId) return;
-    setOpenTabs((tabs) => tabs.map((tab) => (
-      tab.id === activeTabId ? { ...tab, file } : tab
-    )));
-  }, [activeTabId, file]);
+  const updateTab = useCallback((tab: DocumentTab) => {
+    const { tabs, active } = sessionRef.current;
+    const updated = tabs.length ? tabs.map((item) => item.id === tab.id ? tab : item) : [tab];
+    publish(updated, active.id === tab.id ? tab : active);
+  }, [publish]);
 
   useEffect(() => {
     defaultEncodingRef.current = defaultEncoding;
@@ -244,61 +255,111 @@ export function useFileTabs({
     }, 900);
   }, [clearSaveVisualTimer]);
 
-  const applyOpenedFile = useCallback((opened: OpenedFile, path?: string) => {
+  const showTab = useCallback((tab: DocumentTab, tabs: DocumentTab[]) => {
+    publish(tabs, tab);
     clearSaveVisualTimer();
-    const id = fileTabId(opened, path);
-    const existingIndex = openTabsRef.current.findIndex((tab) => (
-      opened.path && tab.file.path && sameDocumentPath(opened.path, tab.file.path)
-    ));
-    const activeId = existingIndex >= 0 ? openTabsRef.current[existingIndex]!.id : id;
-    const nextTabs = existingIndex >= 0
-      ? openTabsRef.current.map((tab, index) => index === existingIndex ? { id: tab.id, file: opened } : tab)
-      : [...openTabsRef.current, { id, file: opened }];
-    // 先更新 ref，避免文档切换期间的编辑器回调把新正文写回旧标签身份。
-    openTabsRef.current = nextTabs;
-    activeTabIdRef.current = activeId;
-    fileRef.current = opened;
-    tabRevisionsRef.current.set(activeId, 0);
-    documentRevisionRef.current = 0;
-    setOpenTabs(nextTabs);
-    setActiveTabId(activeId);
-    setFile(opened);
-    setSaveVisualState(opened.dirty ? 'dirty' : 'idle');
-    setToc(opened.fileType === 'docx' ? [] : extractToc(opened.content));
-    const openedPath = opened.path || path || '';
-    if (openedPath) {
-      setLastOpenedPath(openedPath);
-      addRecentFile(openedPath, opened.name);
-    }
+    const { file } = tab;
+    const failure = autoSaveFailuresRef.current.get(tab.id);
+    const autoSaveError = autoSaveEnabled && file.dirty && !tab.conflict && failure?.revision === tab.revision
+      ? autoSaveFailureMessage(failure.count) : '';
+    setSaveVisualState(autoSaveError ? 'error' : file.dirty ? 'dirty' : 'idle');
+    setToc(file.fileType === 'docx' ? [] : extractToc(file.content));
     setDiskChangeMessage('');
     setTransientMessage('');
-    setHtmlPresentationVisible(opened.fileType === 'html');
+    setAutoSaveError(autoSaveError);
     setFindVisible(false);
-    if (opened.fileType === 'docx') {
-      setRightPanelMode('none');
-    } else {
-      setEditorMode('wysiwyg');
-    }
+    setHtmlPresentationVisible(file.fileType === 'html');
+    if (file.fileType === 'docx') setRightPanelMode('none');
   }, [
-    clearSaveVisualTimer,
-    extractToc,
-    setDiskChangeMessage,
-    setEditorMode,
-    setFindVisible,
-    setHtmlPresentationVisible,
-    setRightPanelMode,
-    setToc,
-    setTransientMessage,
+    autoSaveEnabled, clearSaveVisualTimer, extractToc, publish, setAutoSaveError, setDiskChangeMessage,
+    setFindVisible, setHtmlPresentationVisible, setRightPanelMode, setToc, setTransientMessage,
   ]);
+
+  const reportConflict = useCallback((tab: DocumentTab, fingerprint?: DocumentFingerprint) => {
+    updateTab({ ...tab, conflict: { path: tab.file.path, ts: Date.now(), fingerprint } });
+    if (sessionRef.current.active.id === tab.id) {
+      clearSaveVisualTimer();
+      setSaveVisualState(tab.file.dirty ? 'dirty' : 'idle');
+    }
+  }, [clearSaveVisualTimer, updateTab]);
+
+  const reloadTab = useCallback((tab: DocumentTab, opened: OpenedFile) => {
+    autoSaveFailuresRef.current.delete(tab.id);
+    updateTab({ id: tab.id, revision: tab.revision + 1, file: opened });
+    if (sessionRef.current.active.id !== tab.id) return;
+    clearSaveVisualTimer();
+    setSaveVisualState('idle');
+    setToc(opened.fileType === 'docx' ? [] : extractToc(opened.content));
+    setDiskChangeMessage('');
+    setAutoSaveError('');
+  }, [clearSaveVisualTimer, extractToc, setAutoSaveError, setDiskChangeMessage, setToc, updateTab]);
+
+  const checkDisk = useCallback(async (id: string) => {
+    if (!isTauriRuntime) return;
+    const pending = saveQueuesRef.current.get(id);
+    if (pending) await pending;
+    const tab = getTab(id);
+    if (!tab?.file.path) return;
+    const { path, fingerprint, encoding } = tab.file;
+    const unchangedBase = () => {
+      const current = getTab(id);
+      if (current?.file.path === path && current.file.fingerprint === fingerprint) return current;
+    };
+    try {
+      const { getDocumentFingerprint, openPath } = await import('../services/fileService');
+      const disk = await getDocumentFingerprint(path);
+      const current = unchangedBase();
+      if (!current || sameFingerprint(disk, fingerprint)) return;
+      if (current.file.dirty || current.conflict) {
+        if (!sameFingerprint(disk, current.conflict?.fingerprint)) reportConflict(current, disk);
+        return;
+      }
+      const opened = await openPath(path, encoding ?? defaultEncodingRef.current);
+      const latest = unchangedBase();
+      if (!latest) return;
+      if (latest.file.dirty || latest.conflict) {
+        reportConflict(latest, opened.fingerprint);
+        return;
+      }
+      reloadTab(latest, opened);
+      if (sessionRef.current.active.id === id) setTransientMessage('已自动从磁盘重新加载。');
+    } catch (error) {
+      const current = unchangedBase();
+      if (!current) return;
+      if (current.file.dirty) reportConflict(current);
+      if (sessionRef.current.active.id === id) {
+        setDiskChangeMessage(`检查磁盘文件失败：${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+  }, [getTab, isTauriRuntime, reloadTab, reportConflict, setDiskChangeMessage, setTransientMessage]);
+
+  const activateTab = useCallback(async (tab: DocumentTab) => {
+    if (sessionRef.current.active.id !== tab.id) showTab(tab, sessionRef.current.tabs);
+    if (tab.file.path) await checkDisk(tab.id);
+  }, [checkDisk, showTab]);
+
+  const applyOpenedFile = useCallback(async (opened: OpenedFile) => {
+    const existing = getOpenTabByPath(opened.path);
+    if (existing) return activateTab(existing);
+    if (saveTargetsRef.current.has(documentPathKey(opened.path))) {
+      setTransientMessage('此文件正在保存，请稍后打开。');
+      return;
+    }
+    const tab = createTab(opened);
+    showTab(tab, [...sessionRef.current.tabs, tab]);
+    if (opened.path) {
+      setLastOpenedPath(opened.path);
+      addRecentFile(opened.path, opened.name);
+    }
+    if (opened.fileType !== 'docx') setEditorMode('wysiwyg');
+  }, [activateTab, getOpenTabByPath, setEditorMode, setTransientMessage, showTab]);
 
   const handleOpen = useCallback(async () => {
     const { openFile } = await import('../services/fileService');
     const opened = await openFile(defaultEncodingRef.current);
-    if (opened) {
-      if (!await canChangeDocument({ kind: 'open', targetPath: opened.path })) return;
-      if (opened.path) await allowAssetDirectoryForPath(opened.path);
-      applyOpenedFile(opened);
-    }
+    if (!opened || !await canChangeDocument({ kind: 'open', targetPath: opened.path })) return;
+    if (opened.path) await allowAssetDirectoryForPath(opened.path);
+    await applyOpenedFile(opened);
   }, [applyOpenedFile, canChangeDocument]);
 
   const handleOpenFolder = useCallback(async () => {
@@ -312,93 +373,41 @@ export function useFileTabs({
     }
   }, [onWorkspaceRootChange, setTransientMessage]);
 
+  const nextUntitledName = useCallback(() => {
+    const index = untitledCounterRef.current++;
+    return index === 1 ? '未命名.md' : `未命名 ${index}.md`;
+  }, []);
+
   const handleNewFile = useCallback(() => {
     void canChangeDocument({ kind: 'new' }).then((allowed) => {
-      if (!allowed) return;
-      const index = untitledCounterRef.current++;
-      const name = index === 1 ? '未命名.md' : `未命名 ${index}.md`;
-      applyOpenedFile(createEmptyFile(name), `untitled-${index}-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+      if (allowed) void applyOpenedFile(createEmptyFile(nextUntitledName()));
     });
-  }, [applyOpenedFile, canChangeDocument]);
+  }, [applyOpenedFile, canChangeDocument, nextUntitledName]);
 
   const handleOpenPath = useCallback(async (path: string) => {
     if (!await canChangeDocument({ kind: 'open', targetPath: path })) return;
+    const existing = getOpenTabByPath(path);
+    if (existing) return activateTab(existing);
     const { openPath } = await import('../services/fileService');
     try {
       const opened = await openPath(path, defaultEncodingRef.current);
       await allowAssetDirectoryForPath(path);
-      applyOpenedFile(opened, path);
+      await applyOpenedFile(opened);
     } catch (error) {
       removeRecentFile(path);
       setTransientMessage('打开失败，已从最近文件移除。');
       throw error;
     }
-  }, [applyOpenedFile, canChangeDocument, setTransientMessage]);
+  }, [activateTab, applyOpenedFile, canChangeDocument, getOpenTabByPath, setTransientMessage]);
 
   const handleSwitchTab = useCallback((tabId: string) => {
-    const tab = openTabsRef.current.find((candidate) => candidate.id === tabId);
-    if (!tab || tab.id === activeTabIdRef.current) return;
-    const requestId = tabSwitchRequestRef.current + 1;
-    tabSwitchRequestRef.current = requestId;
-    void canChangeDocument({ kind: 'switch-tab', targetPath: tab.file.path }).then(async (allowed) => {
-      if (!allowed) return;
-      let nextFile = tab.file;
-      let changedWhileBackground = false;
-      if (isTauriRuntime && tab.file.path) {
-        try {
-          const { getDocumentFingerprint, openPath } = await import('../services/fileService');
-          const fingerprint = await getDocumentFingerprint(tab.file.path);
-          const known = tab.file.fingerprint;
-          const sameFingerprint = known
-            && known.size === fingerprint.size
-            && known.modifiedAt === fingerprint.modifiedAt
-            && known.hash === fingerprint.hash;
-          if (!sameFingerprint) {
-            if (tab.file.dirty) {
-              changedWhileBackground = true;
-            } else {
-              nextFile = await openPath(tab.file.path, tab.file.encoding ?? defaultEncodingRef.current);
-            }
-          }
-        } catch (error) {
-          setTransientMessage(`检查磁盘文件失败：${error instanceof Error ? error.message : String(error)}`);
-        }
-      }
-      if (requestId !== tabSwitchRequestRef.current) return;
-      const nextTabs = openTabsRef.current.map((candidate) => (
-        candidate.id === tab.id ? { ...candidate, file: nextFile } : candidate
-      ));
-      openTabsRef.current = nextTabs;
-      activeTabIdRef.current = tab.id;
-      fileRef.current = nextFile;
-      documentRevisionRef.current = tabRevisionsRef.current.get(tab.id) ?? 0;
-      setOpenTabs(nextTabs);
-      setActiveTabId(tab.id);
-      setFile(nextFile);
-      setToc(nextFile.fileType === 'docx' ? [] : extractToc(nextFile.content));
-      clearSaveVisualTimer();
-      setSaveVisualState(nextFile.dirty ? 'dirty' : 'idle');
-      setDiskChangeMessage('');
-      setTransientMessage('');
-      setFindVisible(false);
-      setHtmlPresentationVisible(nextFile.fileType === 'html');
-      setExternalChangeConflict(changedWhileBackground ? { path: nextFile.path, ts: Date.now() } : null);
-      if (nextFile.fileType === 'docx') {
-        setRightPanelMode('none');
-      }
+    const tab = getTab(tabId);
+    if (!tab || tab === sessionRef.current.active) return;
+    void canChangeDocument({ kind: 'switch-tab', targetPath: tab.file.path }).then((allowed) => {
+      const latest = getTab(tabId);
+      if (allowed && latest) void activateTab(latest);
     });
-  }, [
-    canChangeDocument,
-    clearSaveVisualTimer,
-    extractToc,
-    isTauriRuntime,
-    setDiskChangeMessage,
-    setFindVisible,
-    setHtmlPresentationVisible,
-    setRightPanelMode,
-    setToc,
-    setTransientMessage,
-  ]);
+  }, [activateTab, canChangeDocument, getTab]);
 
   const closeTypolaWindow = useCallback((appWindow: ReturnType<typeof getCurrentWindow>) => {
     windowCloseInProgressRef.current = true;
@@ -413,104 +422,96 @@ export function useFileTabs({
     });
   }, []);
 
-  const enqueueSave = useCallback((snapshot: SaveSnapshot, saveAs = false) => {
-    const key = snapshot.file.path
-      ? documentPathKey(snapshot.file.path)
-      : `tab:${snapshot.tabId}`;
-    const previous = saveQueuesRef.current.get(key) ?? Promise.resolve();
-    const operation = previous.catch(() => undefined).then(async () => {
-      const pendingPath = documentPathKey(snapshot.file.path);
-      if (pendingPath) {
-        pendingSelfWritesRef.current.set(pendingPath, (pendingSelfWritesRef.current.get(pendingPath) ?? 0) + 1);
+  const enqueueSave = useCallback((snapshot: DocumentTab, saveAs = false) => {
+    const { id } = snapshot;
+    const pendingRename = renameReservationsRef.current.get(documentPathKey(snapshot.file.path));
+    const previous = saveQueuesRef.current.get(id) ?? Promise.resolve();
+    const operation = previous.then(async () => {
+      const { saveFile, saveFileAs } = await import('../services/fileService');
+      const renamedPath = pendingRename ? await pendingRename : undefined;
+      const base = getTab(id);
+      if (!base || (base.file.path !== snapshot.file.path
+        && (!renamedPath || !sameDocumentPath(base.file.path, renamedPath)))) return false;
+      if (base.file.path && saveTargetsRef.current.has(documentPathKey(base.file.path))) {
+        setTransientMessage('文档正在重命名，请稍后保存。');
+        return false;
       }
-      try {
-        const { saveFile, saveFileAs } = await import('../services/fileService');
-        return saveAs
-          ? saveFileAs(snapshot.file, defaultEncodingRef.current)
-          : saveFile(snapshot.file);
-      } catch (error) {
-        if (pendingPath) {
-          const count = (pendingSelfWritesRef.current.get(pendingPath) ?? 1) - 1;
-          if (count > 0) pendingSelfWritesRef.current.set(pendingPath, count);
-          else pendingSelfWritesRef.current.delete(pendingPath);
+      if (!saveAs && base.conflict) {
+        setTransientMessage(`请先处理“${base.file.name}”的外部修改，或将手稿另存为新文件。`);
+        return false;
+      }
+      // 队列中的下一次保存使用前一次成功写入的指纹，正文仍取用户请求保存时的版本。
+      const file = {
+        ...snapshot.file,
+        path: base.file.path,
+        name: base.file.name,
+        fileType: base.file.fileType,
+        fingerprint: base.file.fingerprint,
+      };
+      let reservedPath = '';
+      const checkTarget = (path: string) => {
+        const current = getTab(id);
+        if (!current || current.file.path !== file.path) return null;
+        const owner = getOpenTabByPath(path);
+        if (owner?.id === id && current.conflict) {
+          setTransientMessage('请先处理外部修改，或选择其他文件名。');
+          return null;
         }
-        throw error;
+        const key = documentPathKey(path);
+        if ((owner && owner.id !== id) || saveTargetsRef.current.has(key)) {
+          setTransientMessage('目标文件已在其他标签中打开或正在保存，请选择其他文件名。');
+          return null;
+        }
+        reservedPath = key;
+        saveTargetsRef.current.add(key);
+        return { expectedFingerprint: owner?.file.fingerprint };
+      };
+      try {
+        const updated = saveAs
+          ? await saveFileAs(file, defaultEncodingRef.current, checkTarget)
+          : file.path ? await saveFile(file) : await saveFile(file, file.encoding ?? defaultEncodingRef.current, checkTarget);
+        if (updated === file) return false;
+        if (updated.path !== file.path) setDocumentPathsVersion(version => version + 1);
+        lastSelfWriteRef.current = { path: updated.path, fingerprint: updated.fingerprint, at: Date.now() };
+        const current = getTab(id);
+        if (!current || current.file.path !== file.path) return false;
+        if (autoSaveFailuresRef.current.get(id)?.revision === snapshot.revision) autoSaveFailuresRef.current.delete(id);
+        const nextFile = {
+          ...updated,
+          content: current.file.content,
+          dirty: current.file.content !== updated.lastSavedContent,
+        };
+        updateTab({ id, revision: current.revision, file: nextFile });
+        if (sessionRef.current.active.id === id) {
+          if (nextFile.path) setLastOpenedPath(nextFile.path);
+          if (nextFile.dirty) setSaveVisualState('dirty');
+          else markSavedSoon();
+          setAutoSaveError('');
+          setDiskChangeMessage('');
+        }
+        if (updated.path && updated.path !== file.path) await allowAssetDirectoryForPath(updated.path);
+        return true;
+      } catch (error) {
+        if (!String(error).includes('DOCUMENT_CONFLICT')) throw error;
+        const { getDocumentFingerprint } = await import('../services/fileService');
+        const disk = await getDocumentFingerprint(file.path).catch(() => undefined);
+        const current = getTab(id);
+        if (current?.file.path === file.path) reportConflict(current, disk);
+        return false;
+      } finally {
+        if (reservedPath) saveTargetsRef.current.delete(reservedPath);
       }
     });
     const settled = operation.then(() => undefined, () => undefined);
-    saveQueuesRef.current.set(key, settled);
+    saveQueuesRef.current.set(id, settled);
     void settled.finally(() => {
-      if (saveQueuesRef.current.get(key) === settled) saveQueuesRef.current.delete(key);
+      if (saveQueuesRef.current.get(id) === settled) saveQueuesRef.current.delete(id);
     });
     return operation;
-  }, []);
-
-  const applySaveResult = useCallback((snapshot: SaveSnapshot, updated: OpenedFile): boolean => {
-    for (const path of new Set([snapshot.file.path, updated.path].filter(Boolean))) {
-      const key = documentPathKey(path);
-      const count = (pendingSelfWritesRef.current.get(key) ?? 1) - 1;
-      if (count > 0) pendingSelfWritesRef.current.set(key, count);
-      else pendingSelfWritesRef.current.delete(key);
-    }
-    if (updated === snapshot.file) return false;
-    lastSelfWriteRef.current = { path: updated.path, fingerprint: updated.fingerprint, at: Date.now() };
-    const target = openTabsRef.current.find((candidate) => candidate.id === snapshot.tabId);
-    if (!target) return true;
-
-    const currentFile = target.file;
-    const currentRevision = tabRevisionsRef.current.get(snapshot.tabId) ?? 0;
-    const snapshotIsCurrent = currentRevision === snapshot.revision
-      && currentFile.content === snapshot.file.content;
-    const nextFile = snapshotIsCurrent
-      ? { ...updated, dirty: false }
-      : {
-        ...currentFile,
-        path: updated.path,
-        name: updated.name,
-        encoding: updated.encoding,
-        hasBom: updated.hasBom,
-        lineEnding: updated.lineEnding,
-        fingerprint: updated.fingerprint,
-        lastSavedContent: updated.lastSavedContent,
-        dirty: currentFile.content !== updated.lastSavedContent,
-      };
-    const nextTabs = openTabsRef.current.map((candidate) => (
-      candidate.id === snapshot.tabId ? { ...candidate, file: nextFile } : candidate
-    ));
-    openTabsRef.current = nextTabs;
-    setOpenTabs(nextTabs);
-    if (activeTabIdRef.current === snapshot.tabId) {
-      fileRef.current = nextFile;
-      setFile(nextFile);
-      if (nextFile.path) setLastOpenedPath(nextFile.path);
-      setSaveVisualState(nextFile.dirty ? 'dirty' : 'saved');
-    }
-    return true;
-  }, []);
-
-  const saveDirtyFilesBeforeClose = useCallback(async (targetTabs?: OpenFileTab[]) => {
-    const activeId = activeTabIdRef.current;
-    const tabs = openTabsRef.current.map((tab) => (
-      tab.id === activeId ? { ...tab, file: fileRef.current } : tab
-    ));
-    const dirtyTabs = targetTabs ?? tabs.filter((tab) => tab.file.dirty && tab.file.fileType !== 'docx');
-
-    for (const tab of dirtyTabs) {
-      const snapshot = {
-        tabId: tab.id,
-        file: { ...tab.file },
-        revision: tabRevisionsRef.current.get(tab.id) ?? 0,
-      };
-      const updated = await enqueueSave(snapshot);
-      if (!applySaveResult(snapshot, updated)) return false;
-    }
-
-    autoSaveFailureRef.current = { key: '', count: 0, suspended: false };
-    setAutoSaveError('');
-    setDiskChangeMessage('');
-    dirtyFilesRef.current = false;
-    return true;
-  }, [applySaveResult, enqueueSave, setAutoSaveError, setDiskChangeMessage]);
+  }, [
+    getOpenTabByPath, getTab, markSavedSoon, reportConflict, setAutoSaveError,
+    setDiskChangeMessage, setTransientMessage, updateTab,
+  ]);
 
   const requestUnsavedChoice = useCallback((
     message: string,
@@ -530,72 +531,44 @@ export function useFileTabs({
     resolve?.(decision);
   }, []);
 
-  const confirmCloseWithDirtyFiles = useCallback(async () => {
-    if (!dirtyFilesRef.current) return true;
-    const activeId = activeTabIdRef.current;
-    const liveActive = fileRef.current;
-    const tabs = openTabsRef.current.map((tab) => (
-      tab.id === activeId ? { ...tab, file: liveActive } : tab
+  const confirmClose = useCallback(async (tabId?: string) => {
+    const queues = saveQueuesRef.current;
+    if (queues.size) await (tabId ? queues.get(tabId) : Promise.all(queues.values()));
+    const dirtyTabs = sessionRef.current.tabs.filter((tab) => (
+      (!tabId || tab.id === tabId) && tab.file.dirty && tab.file.fileType !== 'docx'
     ));
-    const dirtyTabs = tabs.filter((tab) => tab.file.dirty && tab.file.fileType !== 'docx');
-    if (!activeId && liveActive.dirty && liveActive.fileType !== 'docx') {
-      dirtyTabs.push({ id: '', file: liveActive });
-    }
-
+    const discarded = new Set<DocumentTab>();
     for (const [index, tab] of dirtyTabs.entries()) {
+      const position = tabId ? '' : `（${index + 1} / ${dirtyTabs.length}）`;
       const choice = await requestUnsavedChoice(
-        `“${tab.file.name}” 有未保存的修改（${index + 1} / ${dirtyTabs.length}），是否保存后关闭？`,
-        {
-          allowSaveAll: index < dirtyTabs.length - 1,
-          allowDiscardAll: index < dirtyTabs.length - 1,
-        },
+        `“${tab.file.name}” 有未保存的修改${position}，是否保存后关闭？`,
+        { allowSaveAll: index < dirtyTabs.length - 1, allowDiscardAll: index < dirtyTabs.length - 1 },
       );
       if (choice === 'cancel') return false;
-      if (choice === 'discard-all') return true;
-      const tabsToSave = choice === 'save-all' ? dirtyTabs.slice(index) : [tab];
-      if (choice === 'discard') continue;
-      try {
-        if (!await saveDirtyFilesBeforeClose(tabsToSave)) return false;
-        if (choice === 'save-all') break;
-      } catch (error) {
-        console.warn('Failed to save before closing:', error);
-        await messageDialog('保存失败，已取消关闭。请检查文件权限或磁盘状态后重试。', { title: '保存失败' });
-        return false;
+      const all = choice === 'save-all' || choice === 'discard-all';
+      for (const target of all ? dirtyTabs.slice(index) : [tab]) {
+        if (choice === 'discard' || choice === 'discard-all') {
+          discarded.add(target);
+          continue;
+        }
+        try {
+          if (getTab(target.id) !== target || !await enqueueSave(target)) return false;
+          if (getTab(target.id)?.file.dirty) return false;
+        } catch (error) {
+          console.warn('Failed to save before closing:', error);
+          const action = tabId ? '关闭标签页' : '关闭';
+          await messageDialog(`保存失败，已取消${action}。请检查文件权限或磁盘状态后重试。`, { title: '保存失败' });
+          return false;
+        }
       }
+      if (all) break;
     }
+    return !sessionRef.current.tabs.some((tab) => (
+      (!tabId || tab.id === tabId) && tab.file.dirty && !discarded.has(tab)
+    ));
+  }, [enqueueSave, getTab, requestUnsavedChoice]);
 
-    autoSaveFailureRef.current = { key: '', count: 0, suspended: false };
-    setAutoSaveError('');
-    setDiskChangeMessage('');
-    dirtyFilesRef.current = false;
-    return true;
-  }, [requestUnsavedChoice, saveDirtyFilesBeforeClose, setAutoSaveError, setDiskChangeMessage]);
-
-  const confirmCloseTabWithDirtyFile = useCallback(async (targetFile: OpenedFile) => {
-    if (!targetFile.dirty || targetFile.fileType === 'docx') return true;
-    const choice = await requestUnsavedChoice(`“${targetFile.name}” 有未保存的修改，是否保存后关闭？`);
-    if (choice === 'cancel') return false;
-    if (choice === 'discard' || choice === 'discard-all') return true;
-    try {
-      const tab = openTabsRef.current.find((candidate) => candidate.file === targetFile)
-        ?? openTabsRef.current.find((candidate) => sameDocumentPath(candidate.file.path, targetFile.path));
-      const snapshot = {
-        tabId: tab?.id ?? activeTabIdRef.current,
-        file: { ...targetFile },
-        revision: tabRevisionsRef.current.get(tab?.id ?? activeTabIdRef.current) ?? 0,
-      };
-      const updated = await enqueueSave(snapshot);
-      if (!applySaveResult(snapshot, updated)) return false;
-      autoSaveFailureRef.current = { key: '', count: 0, suspended: false };
-      setAutoSaveError('');
-      setDiskChangeMessage('');
-      return true;
-    } catch (error) {
-      console.warn('Failed to save before closing tab:', error);
-      await messageDialog('保存失败，已取消关闭标签页。请检查文件权限或磁盘状态后重试。', { title: '保存失败' });
-      return false;
-    }
-  }, [applySaveResult, enqueueSave, requestUnsavedChoice, setAutoSaveError, setDiskChangeMessage]);
+  const confirmCloseWithDirtyFiles = useCallback(() => confirmClose(), [confirmClose]);
 
   useEffect(() => {
     if (!isTauriRuntime) return undefined;
@@ -616,125 +589,98 @@ export function useFileTabs({
     return () => unlisten?.();
   }, [closeTypolaWindow, confirmCloseWithDirtyFiles, isTauriRuntime]);
 
-  const handleCloseTab = useCallback((tabId: string) => {
-    const tab = openTabsRef.current.find((candidate) => candidate.id === tabId);
-    if (!tab) return;
-    const closingActiveTab = activeTabIdRef.current === tabId;
-    void (async () => {
-      if (closingActiveTab && !await canChangeDocument({ kind: 'close-tab' })) return;
-      const liveTabFile = closingActiveTab
-        ? fileRef.current
-        : openTabsRef.current.find((candidate) => candidate.id === tabId)?.file ?? tab.file;
-      const shouldClose = await confirmCloseTabWithDirtyFile(liveTabFile);
-      if (!shouldClose) return;
-      const removedIndex = openTabsRef.current.findIndex((candidate) => candidate.id === tabId);
-      const nextTabs = openTabsRef.current.filter((candidate) => candidate.id !== tabId);
-      openTabsRef.current = nextTabs;
-      setOpenTabs(nextTabs);
-      if (activeTabIdRef.current !== tabId) return;
-      const nextActive = nextTabs[Math.max(0, removedIndex - 1)] ?? nextTabs[0];
-      if (nextActive) {
-        activeTabIdRef.current = nextActive.id;
-        fileRef.current = nextActive.file;
-        setActiveTabId(nextActive.id);
-        setFile(nextActive.file);
-        clearSaveVisualTimer();
-        setSaveVisualState(nextActive.file.dirty ? 'dirty' : 'idle');
-        setToc(nextActive.file.fileType === 'docx' ? [] : extractToc(nextActive.file.content));
-      } else {
-        const emptyFile = createEmptyFile();
-        activeTabIdRef.current = '';
-        fileRef.current = emptyFile;
-        setActiveTabId('');
-        setFile(emptyFile);
-        clearSaveVisualTimer();
-        setSaveVisualState('idle');
-        setToc([]);
-      }
-    })();
-  }, [canChangeDocument, clearSaveVisualTimer, confirmCloseTabWithDirtyFile, extractToc, setToc]);
-
-  // Issue #283:删除工作区文件/文件夹后,强制关闭位于该路径之下(含等于)的所有标签。
-  // 删除确认对话框已提示未保存修改将随之丢弃,故不弹二次 dirty 确认;
-  // activeTab 被关掉时按 handleCloseTab 相同策略重选相邻标签。
-  const forceCloseTabsUnder = useCallback((deletedPath: string) => {
-    const key = documentPathKey(deletedPath).replace(/\/+$/, '');
-    const matches = (tabPath: string) => {
-      const tabKey = documentPathKey(tabPath);
-      return tabKey === key || tabKey.startsWith(`${key}/`);
-    };
-    const closingActive = openTabsRef.current.some((tab) => (
-      tab.id === activeTabIdRef.current && tab.file.path && matches(tab.file.path)
-    ));
-    const removedIndex = Math.max(0, openTabsRef.current.findIndex((tab) => (
-      tab.file.path && matches(tab.file.path)
-    )));
-    const nextTabs = openTabsRef.current.filter((tab) => !(tab.file.path && matches(tab.file.path)));
-    if (nextTabs.length === openTabsRef.current.length) return;
-    openTabsRef.current = nextTabs;
-    setOpenTabs(nextTabs);
-    dirtyFilesRef.current = nextTabs.some((tab) => tab.file.dirty);
-    if (!closingActive) return;
-    const nextActive = nextTabs[Math.max(0, removedIndex - 1)] ?? nextTabs[0];
-    if (nextActive) {
-      activeTabIdRef.current = nextActive.id;
-      fileRef.current = nextActive.file;
-      setActiveTabId(nextActive.id);
-      setFile(nextActive.file);
-      clearSaveVisualTimer();
-      setSaveVisualState(nextActive.file.dirty ? 'dirty' : 'idle');
-      setToc(nextActive.file.fileType === 'docx' ? [] : extractToc(nextActive.file.content));
-    } else {
-      const emptyFile = createEmptyFile();
-      activeTabIdRef.current = '';
-      fileRef.current = emptyFile;
-      setActiveTabId('');
-      setFile(emptyFile);
-      clearSaveVisualTimer();
-      setSaveVisualState('idle');
-      setToc([]);
+  const removeTabs = useCallback((matches: (tab: DocumentTab) => boolean) => {
+    const { tabs, active } = sessionRef.current;
+    const removedIndex = tabs.findIndex(matches);
+    if (removedIndex < 0) return;
+    for (const tab of tabs) {
+      if (matches(tab)) autoSaveFailuresRef.current.delete(tab.id);
     }
-  }, [clearSaveVisualTimer, extractToc, setToc]);
-
-  const handleRequestRename = useCallback((tabId = activeTabIdRef.current) => {
-    const target = openTabsRef.current.find((tab) => tab.id === tabId);
-    const targetFile = target?.file ?? fileRef.current;
-    if (!targetFile.path) {
-      setRenameDialog({ tabId, name: targetFile.name, error: '未保存文档请先保存后再重命名。' });
+    const remaining = tabs.filter((tab) => !matches(tab));
+    if (!matches(active)) {
+      publish(remaining, active);
       return;
     }
-    setRenameDialog({ tabId, name: targetFile.name });
-  }, []);
+    const next = remaining[Math.max(0, removedIndex - 1)] ?? remaining[0];
+    showTab(next ?? createTab(createEmptyFile()), remaining);
+    if (next?.file.path) void checkDisk(next.id);
+  }, [checkDisk, publish, showTab]);
+
+  const handleCloseTab = useCallback((tabId: string) => {
+    void (async () => {
+      if (sessionRef.current.active.id === tabId && !await canChangeDocument({ kind: 'close-tab' })) return;
+      if (!await confirmClose(tabId)) return;
+      removeTabs((tab) => tab.id === tabId);
+    })();
+  }, [canChangeDocument, confirmClose, removeTabs]);
+
+  // 删除确认已提示将丢弃未保存修改，删除后直接关闭目标及其子目录中的文稿。
+  const forceCloseTabsUnder = useCallback((deletedPath: string) => {
+    const key = documentPathKey(deletedPath).replace(/\/+$/, '');
+    removeTabs((tab) => {
+      const path = documentPathKey(tab.file.path);
+      return !!path && (path === key || path.startsWith(`${key}/`));
+    });
+  }, [removeTabs]);
+
+  const handleRequestRename = useCallback((tabId = sessionRef.current.active.id) => {
+    const target = getTab(tabId);
+    if (!target) return;
+    const { path, name } = target.file;
+    setRenameDialog({ tabId, name, error: path ? undefined : '未保存文档请先保存后再重命名。' });
+  }, [getTab]);
 
   const handleConfirmRename = useCallback(async () => {
     if (!renameDialog) return;
-    const target = openTabsRef.current.find((tab) => tab.id === renameDialog.tabId);
-    const targetFile = target?.file ?? fileRef.current;
-    if (!targetFile.path) return;
+    const { tabId, name } = renameDialog;
+    const target = getTab(tabId);
+    if (!target?.file.path) return;
+    if (saveQueuesRef.current.has(tabId)) {
+      setRenameDialog({ ...renameDialog, error: '文档正在保存，请稍后重试。' });
+      return;
+    }
+    const newName = name.trim();
+    if (!newName || /[\\/]/u.test(newName)) {
+      setRenameDialog({ ...renameDialog, error: '请输入有效的文件名。' });
+      return;
+    }
+    const oldKey = documentPathKey(target.file.path);
+    const separator = Math.max(target.file.path.lastIndexOf('/'), target.file.path.lastIndexOf('\\'));
+    const newPath = `${target.file.path.slice(0, separator + 1)}${newName}`;
+    const newKey = documentPathKey(newPath);
+    const owner = getOpenTabByPath(newPath);
+    if (saveTargetsRef.current.has(oldKey) || saveTargetsRef.current.has(newKey) || (owner && owner.id !== tabId)) {
+      setRenameDialog({ ...renameDialog, error: '目标文件已打开或正在保存，请选择其他文件名。' });
+      return;
+    }
+    const reserved = new Set([oldKey, newKey]);
+    let renamedPath: string | undefined;
+    let releaseRename!: (path: string | undefined) => void;
+    const renameFinished = new Promise<string | undefined>((resolve) => { releaseRename = resolve; });
+    for (const key of reserved) {
+      saveTargetsRef.current.add(key);
+      renameReservationsRef.current.set(key, renameFinished);
+    }
     try {
       const { invoke } = await import('@tauri-apps/api/core');
       const result = await invoke<{ path: string; name: string }>('rename_opened_document', {
-        request: { path: targetFile.path, newName: renameDialog.name },
+        request: { path: target.file.path, newName: name },
       });
+      setDocumentPathsVersion(version => version + 1);
+      const current = getTab(tabId);
+      if (!current || current.file.path !== target.file.path) return;
       const updatedFile = {
-        ...targetFile,
+        ...current.file,
         path: result.path,
         name: result.name,
         fileType: fileTypeForName(result.name),
       };
-      const nextId = fileTabId(updatedFile, result.path);
-      const nextTabs = openTabsRef.current.map((tab) => (
-        tab.id === renameDialog.tabId ? { id: nextId, file: updatedFile } : tab
-      ));
-      openTabsRef.current = nextTabs;
-      fileRef.current = activeTabIdRef.current === renameDialog.tabId ? updatedFile : fileRef.current;
-      setOpenTabs(nextTabs);
-      if (activeTabIdRef.current === renameDialog.tabId) {
-        setActiveTabId(nextId);
-        activeTabIdRef.current = nextId;
-        setFile(updatedFile);
-        setLastOpenedPath(result.path);
-      }
+      updateTab({
+        ...current, file: updatedFile,
+        conflict: current.conflict && { ...current.conflict, path: result.path },
+      });
+      renamedPath = result.path;
+      if (sessionRef.current.active.id === tabId) setLastOpenedPath(result.path);
       addRecentFile(result.path, result.name);
       setRenameDialog(null);
       setTransientMessage('已重命名文件。');
@@ -742,144 +688,82 @@ export function useFileTabs({
       setRenameDialog((current) => current
         ? { ...current, error: error instanceof Error ? error.message : String(error) }
         : current);
+    } finally {
+      for (const key of reserved) {
+        saveTargetsRef.current.delete(key);
+        renameReservationsRef.current.delete(key);
+      }
+      releaseRename(renamedPath);
     }
-  }, [renameDialog, setTransientMessage]);
+  }, [getOpenTabByPath, getTab, renameDialog, setTransientMessage, updateTab]);
 
-  const handleSave = useCallback(async () => {
-    const tabId = activeTabIdRef.current;
-    const snapshot: SaveSnapshot = {
-      tabId,
-      file: { ...fileRef.current },
-      revision: tabRevisionsRef.current.get(tabId) ?? documentRevisionRef.current,
-    };
-    if (snapshot.file.fileType === 'docx') return;
+  const saveActive = useCallback(async (saveAs: boolean) => {
+    const tab = sessionRef.current.active;
+    if (tab.file.fileType === 'docx') return;
     clearSaveVisualTimer();
     setSaveVisualState('saving');
     try {
-      const updated = await enqueueSave(snapshot);
-      if (!applySaveResult(snapshot, updated)) {
-        if (activeTabIdRef.current === tabId) setSaveVisualState(snapshot.file.dirty ? 'dirty' : 'idle');
-        return;
+      if (!await enqueueSave(tab, saveAs) && sessionRef.current.active.id === tab.id) {
+        setSaveVisualState(fileRef.current.dirty ? 'dirty' : 'idle');
       }
-      if (updated.path) await allowAssetDirectoryForPath(updated.path);
-      autoSaveFailureRef.current = { key: '', count: 0, suspended: false };
-      setAutoSaveError('');
-      setDiskChangeMessage('');
-      if (activeTabIdRef.current === tabId) markSavedSoon();
     } catch (error) {
-      if (activeTabIdRef.current === tabId) setSaveVisualState('error');
+      if (sessionRef.current.active.id === tab.id) setSaveVisualState('error');
       throw error;
     }
-  }, [applySaveResult, clearSaveVisualTimer, enqueueSave, markSavedSoon, setAutoSaveError, setDiskChangeMessage]);
+  }, [clearSaveVisualTimer, enqueueSave]);
 
-  const handleSaveAs = useCallback(async () => {
-    const tabId = activeTabIdRef.current;
-    const snapshot: SaveSnapshot = {
-      tabId,
-      file: { ...fileRef.current },
-      revision: tabRevisionsRef.current.get(tabId) ?? documentRevisionRef.current,
-    };
-    if (snapshot.file.fileType === 'docx') return;
-    clearSaveVisualTimer();
-    setSaveVisualState('saving');
-    try {
-      const updated = await enqueueSave(snapshot, true);
-      if (!applySaveResult(snapshot, updated)) {
-        if (activeTabIdRef.current === tabId) setSaveVisualState(snapshot.file.dirty ? 'dirty' : 'idle');
-        return;
-      }
-      if (updated.path) await allowAssetDirectoryForPath(updated.path);
-      autoSaveFailureRef.current = { key: '', count: 0, suspended: false };
-      setAutoSaveError('');
-      setDiskChangeMessage('');
-      if (activeTabIdRef.current === tabId) markSavedSoon();
-    } catch (error) {
-      if (activeTabIdRef.current === tabId) setSaveVisualState('error');
-      throw error;
-    }
-  }, [applySaveResult, clearSaveVisualTimer, enqueueSave, markSavedSoon, setAutoSaveError, setDiskChangeMessage]);
+  const handleSave = useCallback(() => saveActive(false), [saveActive]);
+  const handleSaveAs = useCallback(() => saveActive(true), [saveActive]);
 
   const handleContentChange = useCallback((value: string, origin?: 'table-format') => {
+    const { active, tabs } = sessionRef.current;
+    if (value === active.file.content) return;
+    autoSaveFailuresRef.current.delete(active.id);
     setAutoSaveError('');
     setDiskChangeMessage('');
     setTransientMessage('');
     clearSaveVisualTimer();
-    const acceptAutomaticFormat = origin === 'table-format' && !fileRef.current.dirty;
+    const acceptAutomaticFormat = origin === 'table-format' && !active.file.dirty;
     const nextFile = {
-      ...fileRef.current,
+      ...active.file,
+      name: tabs.length ? active.file.name : nextUntitledName(),
       content: value,
-      lastSavedContent: acceptAutomaticFormat ? value : fileRef.current.lastSavedContent,
-      dirty: acceptAutomaticFormat ? false : value !== fileRef.current.lastSavedContent,
+      lastSavedContent: acceptAutomaticFormat ? value : active.file.lastSavedContent,
+      dirty: !acceptAutomaticFormat && value !== active.file.lastSavedContent,
     };
-    if (value !== fileRef.current.content) {
-      const activeTabId = activeTabIdRef.current;
-      const nextRevision = (tabRevisionsRef.current.get(activeTabId) ?? documentRevisionRef.current) + 1;
-      tabRevisionsRef.current.set(activeTabId, nextRevision);
-      documentRevisionRef.current = nextRevision;
-    }
-    fileRef.current = nextFile;
-    const activeTabId = activeTabIdRef.current;
-    if (activeTabId) {
-      const nextTabs = openTabsRef.current.map((tab) => (
-        tab.id === activeTabId ? { ...tab, file: nextFile } : tab
-      ));
-      openTabsRef.current = nextTabs;
-      setOpenTabs(nextTabs);
-    }
-    dirtyFilesRef.current = nextFile.dirty || openTabsRef.current.some((tab) => tab.file.dirty);
-    setFile(nextFile);
+    updateTab({ ...active, file: nextFile, revision: active.revision + 1 });
     setSaveVisualState(nextFile.dirty ? 'dirty' : 'idle');
-  }, [clearSaveVisualTimer, setAutoSaveError, setDiskChangeMessage, setTransientMessage]);
+  }, [clearSaveVisualTimer, nextUntitledName, setAutoSaveError, setDiskChangeMessage, setTransientMessage, updateTab]);
 
   useEffect(() => {
-    const tabId = activeTabIdRef.current;
-    const snapshot: SaveSnapshot = {
-      tabId,
-      file: { ...fileRef.current },
-      revision: tabRevisionsRef.current.get(tabId) ?? documentRevisionRef.current,
-    };
-    if (!autoSaveEnabled || !snapshot.file.path || !snapshot.file.dirty || snapshot.file.fileType === 'docx') return;
-    const saveKey = `${snapshot.file.path}\n${snapshot.file.content}`;
-    const failure = autoSaveFailureRef.current;
-    if (failure.key === saveKey && failure.suspended) return;
+    if (!autoSaveEnabled || !file.path || !file.dirty || file.fileType === 'docx' || active.conflict) return;
+    const failure = autoSaveFailuresRef.current.get(active.id);
+    if (failure?.revision === active.revision && failure.count >= 3) return;
 
-    const timeout = window.setTimeout(() => {
+    let cancelled = false;
+    let timeout: number;
+    const attempt = () => {
+      if (cancelled || sessionRef.current.active !== active) return;
       clearSaveVisualTimer();
       setSaveVisualState('saving');
-      void enqueueSave(snapshot)
-        .then((updated) => {
-          if (!applySaveResult(snapshot, updated)) throw new Error('自动保存已取消');
-          autoSaveFailureRef.current = { key: '', count: 0, suspended: false };
-          setAutoSaveError('');
-          setDiskChangeMessage('');
-          if (activeTabIdRef.current === tabId) markSavedSoon();
-        })
-        .catch((error) => {
-          const current = autoSaveFailureRef.current;
-          const count = current.key === saveKey ? current.count + 1 : 1;
-          const suspended = count >= 3;
-          autoSaveFailureRef.current = { key: saveKey, count, suspended };
-          setAutoSaveError(suspended
-            ? '自动保存失败，已暂停本次内容的自动重试，请手动保存或继续编辑后再试。'
-            : `自动保存失败（${count}/3），稍后将自动重试。`);
-          setSaveVisualState('error');
-          console.error('Auto-save failed:', error);
-        });
-    }, 800);
-    return () => window.clearTimeout(timeout);
-  }, [
-    applySaveResult,
-    autoSaveEnabled,
-    clearSaveVisualTimer,
-    enqueueSave,
-    file.content,
-    file.dirty,
-    file.fileType,
-    file.path,
-    markSavedSoon,
-    setAutoSaveError,
-    setDiskChangeMessage,
-  ]);
+      void enqueueSave(active).catch((error) => {
+        if (cancelled || sessionRef.current.active !== active) return;
+        const current = autoSaveFailuresRef.current.get(active.id);
+        const count = current?.revision === active.revision ? current.count + 1 : 1;
+        const suspended = count >= 3;
+        autoSaveFailuresRef.current.set(active.id, { revision: active.revision, count });
+        setAutoSaveError(autoSaveFailureMessage(count));
+        setSaveVisualState('error');
+        console.error('Auto-save failed:', error);
+        if (!suspended) timeout = window.setTimeout(attempt, 800);
+      });
+    };
+    timeout = window.setTimeout(attempt, 800);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timeout);
+    };
+  }, [active, autoSaveEnabled, clearSaveVisualTimer, enqueueSave, file, setAutoSaveError]);
 
   useEffect(() => {
     if (!isTauriRuntime || !file.path) return;
@@ -912,55 +796,10 @@ export function useFileTabs({
     let cancelled = false;
 
     void import('../services/documentWatchService')
-      .then(({ onFileChanged }) => onFileChanged(async (payload) => {
-        const current = fileRef.current;
-        if (!current.path || !sameDocumentPath(current.path, payload.path)) return;
-
-        if (pendingSelfWritesRef.current.has(documentPathKey(payload.path))) return;
-
-        try {
-          const { getDocumentFingerprint, openPath } = await import('../services/fileService');
-          const fingerprint = await getDocumentFingerprint(payload.path);
-          const lastSelfWrite = lastSelfWriteRef.current;
-          if (sameDocumentPath(lastSelfWrite.path, payload.path)
-            && lastSelfWrite.fingerprint
-            && lastSelfWrite.fingerprint.size === fingerprint.size
-            && lastSelfWrite.fingerprint.modifiedAt === fingerprint.modifiedAt
-            && lastSelfWrite.fingerprint.hash === fingerprint.hash) {
-            return;
-          }
-
-          if (fileRef.current.dirty) {
-            setExternalChangeConflict({ path: payload.path, ts: Date.now() });
-            return;
-          }
-
-          const opened = await openPath(payload.path, current.encoding ?? defaultEncoding);
-          const content = opened.content;
-          if (fileRef.current.path && sameDocumentPath(fileRef.current.path, payload.path)
-              && !fileRef.current.dirty) {
-            const nextFile = { ...opened, content, lastSavedContent: content, dirty: false };
-            fileRef.current = nextFile;
-            const nextTabs = openTabsRef.current.map((tab) => (
-              tab.id === activeTabIdRef.current ? { ...tab, file: nextFile } : tab
-            ));
-            openTabsRef.current = nextTabs;
-            setOpenTabs(nextTabs);
-            setFile(nextFile);
-            tabRevisionsRef.current.set(activeTabIdRef.current, 0);
-            documentRevisionRef.current = 0;
-            setToc(extractToc(content));
-            setDiskChangeMessage('');
-            setTransientMessage('已自动从磁盘重新加载。');
-          }
-        } catch (error) {
-          console.warn('Failed to auto-reload file:', error);
-          if (fileRef.current.dirty) {
-            setExternalChangeConflict({ path: payload.path, ts: Date.now() });
-          } else {
-            setDiskChangeMessage('磁盘文件已在外部变更，请保存前确认是否需要重新打开。');
-          }
-        }
+      .then(({ onFileChanged }) => onFileChanged(async ({ path }) => {
+        if (cancelled) return;
+        const tab = getOpenTabByPath(path);
+        if (tab) await checkDisk(tab.id);
       }))
       .then((fn) => {
         if (cancelled) fn();
@@ -972,76 +811,76 @@ export function useFileTabs({
       cancelled = true;
       unlisten?.();
     };
-  }, [defaultEncoding, extractToc, isTauriRuntime, setDiskChangeMessage, setOpenTabs, setToc, setTransientMessage]);
+  }, [checkDisk, getOpenTabByPath, isTauriRuntime]);
+
+  const readConflict = useCallback(async () => {
+    if (!active.conflict || active !== sessionRef.current.active) return;
+    try {
+      const { openPath } = await import('../services/fileService');
+      const opened = await openPath(active.conflict.path, active.file.encoding ?? defaultEncoding);
+      if (active !== sessionRef.current.active) return;
+      if (!sameFingerprint(active.conflict.fingerprint, opened.fingerprint)) {
+        reportConflict(active, opened.fingerprint);
+        setTransientMessage('外部文件再次变化，请重新确认。');
+        return;
+      }
+      return opened;
+    } catch (error) {
+      if (active === sessionRef.current.active) {
+        setDiskChangeMessage(`无法读取磁盘版本，可将手稿另存为新文件。${String(error)}`);
+      }
+    }
+  }, [active, defaultEncoding, reportConflict, setDiskChangeMessage, setTransientMessage]);
 
   const handleViewDiff = useCallback(async () => {
-    if (!externalChangeConflict) return;
     const { diffTexts } = await import('../services/textDiffService');
-    const current = fileRef.current;
-    if (!current.path) return;
-    try {
-      const { openPath } = await import('../services/fileService');
-      const diskContent = (await openPath(current.path, current.encoding ?? defaultEncoding)).content;
-      const result = diffTexts(current.content, diskContent);
-      setDiffPreview({ path: current.path, ...result });
-    } catch (error) {
-      console.warn('Failed to view diff:', error);
-    }
-  }, [defaultEncoding, externalChangeConflict]);
+    const opened = await readConflict();
+    if (!opened || active !== sessionRef.current.active) return;
+    setDiffPreview({ path: opened.path, ...diffTexts(active.file.content, opened.content) });
+  }, [active, readConflict]);
 
   const handleAcceptExternal = useCallback(async () => {
-    if (!externalChangeConflict) return;
-    const current = fileRef.current;
-    if (!current.path) {
-      setExternalChangeConflict(null);
-      return;
-    }
-    try {
-      const { openPath } = await import('../services/fileService');
-      const opened = await openPath(current.path, current.encoding ?? defaultEncoding);
-      const content = opened.content;
-      const nextFile = { ...opened, content, lastSavedContent: content, dirty: false };
-      fileRef.current = nextFile;
-      const nextTabs = openTabsRef.current.map((tab) => (
-        tab.id === activeTabIdRef.current ? { ...tab, file: nextFile } : tab
-      ));
-      openTabsRef.current = nextTabs;
-      setOpenTabs(nextTabs);
-      setFile(nextFile);
-      tabRevisionsRef.current.set(activeTabIdRef.current, 0);
-      documentRevisionRef.current = 0;
-      setToc(extractToc(content));
-      setExternalChangeConflict(null);
-      setTransientMessage('已采用磁盘版本。');
-    } catch (error) {
-      console.warn('Failed to accept external:', error);
-    }
-  }, [defaultEncoding, externalChangeConflict, extractToc, setToc, setTransientMessage]);
+    const opened = await readConflict();
+    if (!opened || active !== sessionRef.current.active) return false;
+    reloadTab(active, opened);
+    setTransientMessage('已采用磁盘版本。');
+    return true;
+  }, [active, readConflict, reloadTab, setTransientMessage]);
 
-  const handleKeepMine = useCallback(() => {
-    setExternalChangeConflict(null);
-    setTransientMessage('保留你的版本。可在保存前对比。');
-  }, [setTransientMessage]);
+  const handleKeepMine = useCallback(async () => {
+    const opened = await readConflict();
+    if (!opened || active !== sessionRef.current.active) return;
+    const nextFile = {
+      ...active.file,
+      fingerprint: opened.fingerprint,
+      lastSavedContent: opened.content,
+      dirty: active.file.content !== opened.content,
+    };
+    updateTab({ ...active, file: nextFile, conflict: undefined });
+    setSaveVisualState(nextFile.dirty ? 'dirty' : 'idle');
+    setTransientMessage('保存时将用你的版本覆盖已确认的外部修改。');
+  }, [active, readConflict, setTransientMessage, updateTab]);
 
   // dirtyPaths 的 memo 依赖用序列化 key(而非 openTabs 引用):打字期 openTabs 每键
   // 换引用,但 dirty 集合通常不变;序列化 key 相同则复用旧 Set,让 TreeNode memo 生效。
   const dirtyKey = openTabs
     .filter((tab) => tab.file.dirty && tab.file.path)
     .map((tab) => tab.file.path)
-    .join(' ');
-  const dirtyPaths = useMemo(() => new Set(dirtyKey ? dirtyKey.split(' ') : []), [dirtyKey]);
+    .join('\u0000');
+  const dirtyPaths = useMemo(() => new Set(dirtyKey ? dirtyKey.split('\u0000') : []), [dirtyKey]);
 
   const shouldShowTabbar = openTabs.length > 1 || (openTabs.length === 1 && activeTabId !== '');
 
   return {
     file,
-    setFile,
+    editorDocumentId,
+    documentPathsVersion,
+    getOpenTabByPath,
     openTabs,
     activeTabId,
     fileRef,
     documentRevisionRef,
     lastSelfWriteRef,
-    autoSaveFailureRef,
     dirtyPaths,
     saveVisualState,
     shouldShowTabbar,

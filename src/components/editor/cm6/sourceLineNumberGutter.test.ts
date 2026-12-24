@@ -1,23 +1,21 @@
-import { describe, expect, it } from 'vitest';
-import { shouldShowSourceLineNumber, sourceLineNumbers } from './sourceLineNumberGutter';
+import { EditorState } from '@codemirror/state';
+import { EditorView } from '@codemirror/view';
+import { afterEach, describe, expect, it } from 'vitest';
+import { sourceLineNumberGutter } from './sourceLineNumberGutter';
 
-describe('shouldShowSourceLineNumber', () => {
-  it('每一行都显示源码行号', () => {
-    expect(shouldShowSourceLineNumber('# 标题', undefined)).toBe(true);
-    expect(shouldShowSourceLineNumber('新段落', '')).toBe(true);
-    expect(shouldShowSourceLineNumber('续写内容', '上一行内容')).toBe(true);
-    expect(shouldShowSourceLineNumber('## 标题', '上一段')).toBe(true);
-    expect(shouldShowSourceLineNumber('   ', '上一段')).toBe(true);
-  });
+describe('sourceLineNumberGutter', () => {
+  let view: EditorView | undefined;
+  afterEach(() => { view?.destroy(); view = undefined; document.body.replaceChildren(); });
 
-  it('返回文档中的全部源码行', () => {
-    expect([...sourceLineNumbers([
-      '```md',
-      '# 代码中的标题',
-      '- 代码中的列表',
-      '```',
-      '',
-      '正文',
-    ].join('\n'))]).toEqual([1, 2, 3, 4, 5, 6]);
+  it('为每个源码行显示对应行号，包括代码块与空行', () => {
+    view = new EditorView({
+      parent: document.body,
+      state: EditorState.create({
+        doc: '```md\n# 代码中的标题\n- 代码中的列表\n```\n\n正文',
+        extensions: sourceLineNumberGutter(),
+      }),
+    });
+    const numbers = Array.from(view.dom.querySelectorAll('.cm-block-source-line-number'), (element) => element.textContent);
+    expect(numbers).toEqual(['1', '2', '3', '4', '5', '6']);
   });
 });

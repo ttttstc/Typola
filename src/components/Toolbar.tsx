@@ -246,6 +246,8 @@ type ToolbarProps = {
   onInsertImage?: () => void;
   onExportPdf?: () => void;
   onExportWord?: () => void;
+  onExportHtml?: () => void;
+  htmlExporting?: boolean;
   pdfExporting?: boolean;
   wordExporting?: boolean;
   onOpenSettings: () => void;
@@ -258,7 +260,7 @@ export function Toolbar({
   terminalVisible, editingDisabled, docMode,
   onToggleEditorMode, onSelectEditorMode, onFormat, onToggleWorkspacePanel, onToggleWordPreview, onToggleWechatPreview, onToggleArtifacts,
   onToggleRightPanel, onToggleTerminal, onOpenToc, onSetDocMode,
-  onNew, onOpen, onOpenFolder, onSave, onSaveAs, onInsertImage, onExportPdf, onExportWord,
+  onNew, onOpen, onOpenFolder, onSave, onSaveAs, onInsertImage, onExportPdf, onExportWord, onExportHtml, htmlExporting,
   pdfExporting, wordExporting, onOpenSettings, onPreloadSettings,
 }: ToolbarProps) {
   const settings = useSettings();
@@ -283,7 +285,7 @@ export function Toolbar({
   // 导出下拉菜单(用 @floating-ui/react 挂到 body 规避 motion 引入后的 stacking trap)
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const [exportActiveIndex, setExportActiveIndex] = useState<number | null>(null);
-  const exporting = pdfExporting || wordExporting;
+  const exporting = pdfExporting || wordExporting || htmlExporting;
   const exportListRef = useRef<Array<HTMLButtonElement | null>>([]);
   const exportFloating = useFloating({
     open: exportMenuOpen,
@@ -424,6 +426,18 @@ export function Toolbar({
                           disabled={editingDisabled}
                         >
                           {t('toolbarExportWordLabel')}
+                        </button>
+                      )}
+                      {onExportHtml && (
+                        <button
+                          ref={(node) => { exportListRef.current[onExportWord ? 2 : 1] = node; }}
+                          type="button"
+                          role="menuitem"
+                          data-no-window-drag="true"
+                          onClick={() => { setExportMenuOpen(false); onExportHtml(); }}
+                          disabled={editingDisabled}
+                        >
+                          {t('toolbarExportHtmlLabel')}
                         </button>
                       )}
                     </div>

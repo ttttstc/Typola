@@ -18,6 +18,8 @@ import {
 import { getHtmlExportPresetDefinition } from '../services/htmlExportPresets';
 import type { HtmlExportPresetId } from '../services/htmlExportPresets';
 import { markdownToExportHtml } from '../services/markdownExportRenderer';
+import { resolveLocalImages } from '../services/localImageResolver';
+import { ExportImageError } from '../services/exportAssetResolver';
 import { getMermaidTheme } from '../services/themeRegistry';
 
 type WechatPreviewPaneProps = {
@@ -41,11 +43,6 @@ export const WechatPreviewPane = forwardRef<PreviewScrollHandle, WechatPreviewPa
   const settings = useSettings();
   const mermaidTheme = getMermaidTheme(settings.themeId);
   const t = (key: Parameters<typeof translate>[1]) => translate(settings.locale, key);
-  // 260ms 防抖 + useDeferredValue:打字期间不再每键触发全文 unified 流水线
-  // (与 WordPaperPreviewPane 同口径;useDeferredValue 只让渲染不阻塞输入,
-  //  挡不住渲染本身的 CPU 成本)
-  const deferredSource = useDebouncedValue(useDeferredValue(source), 260);
-  const renderRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
 
   useImperativeHandle(ref, () => ({
@@ -69,12 +66,6 @@ export const WechatPreviewPane = forwardRef<PreviewScrollHandle, WechatPreviewPa
       scroller.scrollTop = Math.max(0, offset + sectionHeight * within - 8);
     },
   }), []);
-  const renderIdRef = useRef(0);
-  const [previewResult, setPreviewResult] = useState<WechatPreviewResult | null>(null);
-  const [actionStatus, setActionStatus] = useState<ActionStatus | null>(null);
-  const [status, setStatus] = useState<'empty' | 'loading' | 'ready' | 'error'>(
-    source.trim() ? 'loading' : 'empty',
-  );
   const htmlExportPreset = useMemo(
     () => getHtmlExportPresetDefinition(settings.htmlExportPresetId, settings.customHtmlExportPresets),
     [settings.customHtmlExportPresets, settings.htmlExportPresetId],
@@ -83,7 +74,17 @@ export const WechatPreviewPane = forwardRef<PreviewScrollHandle, WechatPreviewPa
     () => listEnabledHtmlExportPresets(settings),
     [settings],
   );
-  const sourceIsEmpty = deferredSource.trim() === '';
+  const snapshot = useMemo(
+    () => ({ source, fileName, filePath, htmlExportPreset, mermaidTheme }),
+    [source, fileName, filePath, htmlExportPreset, mermaidTheme],
+  );
+  const deferred = useDebouncedValue(useDeferredValue(snapshot), 260);
+  const [preview, setPreview] = useState<{
+    snapshot: typeof snapshot;
+    result: WechatPreviewResult | null;
+    action?: ActionStatus;
+  } | null>(null);
+  const sourceIsEmpty = !/\S/u.test(source);
   const handlePreviewScroll = useCallback(() => {
     if (!onPreviewHeadingScroll) return;
     const scroller = scrollRef.current;
@@ -137,54 +138,44 @@ export const WechatPreviewPane = forwardRef<PreviewScrollHandle, WechatPreviewPa
   }, [onPreviewHeadingScroll, handlePreviewScroll]);
 
   useEffect(() => {
-    const el = renderRef.current;
-    if (!el) return;
-
-    const renderId = renderIdRef.current + 1;
-    renderIdRef.current = renderId;
+    if (deferred !== snapshot || sourceIsEmpty) return;
     let cancelled = false;
-    queueMicrotask(() => {
-      if (cancelled || renderIdRef.current !== renderId) return;
-      setPreviewResult(null);
-      setActionStatus(null);
-      if (!sourceIsEmpty) setStatus('loading');
-    });
-
-    if (sourceIsEmpty) {
-      el.replaceChildren();
-      return () => {
-        cancelled = true;
-      };
-    }
-
-    void markdownToExportHtml(deferredSource, {
-      target: el,
-      filePath,
+    void markdownToExportHtml(snapshot.source, {
+      imageMode: 'source',
       theme: 'light',
-      mermaidTheme,
-    }).then((renderedHtml) => {
-      if (cancelled || renderIdRef.current !== renderId) return;
-      setPreviewResult(createHtmlExportResult(deferredSource, renderedHtml, {
-        preset: htmlExportPreset,
-        title: fileName,
-      }));
-      setStatus('ready');
+      mermaidTheme: snapshot.mermaidTheme,
+    }).then(async (renderedHtml) => {
+      if (cancelled) return;
+      const result = createHtmlExportResult(snapshot.source, renderedHtml, {
+        preset: snapshot.htmlExportPreset,
+        title: snapshot.fileName,
+      });
+      if (result.previewHtml.includes('<img')) {
+        const container = document.implementation.createHTMLDocument().body;
+        container.innerHTML = result.previewHtml;
+        await resolveLocalImages(container, snapshot.filePath);
+        result.previewHtml = container.innerHTML;
+      }
+      if (!cancelled) setPreview({ snapshot, result });
     }).catch((error) => {
-      if (cancelled || renderIdRef.current !== renderId) return;
-      console.warn('Failed to render HTML export preview:', error);
-      el.replaceChildren();
-      setPreviewResult(null);
-      setStatus('error');
+      if (cancelled) return;
+      console.warn('HTML 预览生成失败', error);
+      setPreview({ snapshot, result: null });
     });
 
     return () => {
       cancelled = true;
     };
-  }, [deferredSource, fileName, filePath, htmlExportPreset, mermaidTheme, sourceIsEmpty]);
+  }, [deferred, snapshot, sourceIsEmpty]);
 
-  const effectiveStatus = sourceIsEmpty ? 'empty' : status;
-  const effectiveActionStatus = sourceIsEmpty ? null : actionStatus;
-  const canUsePreviewResult = effectiveStatus === 'ready' && previewResult !== null;
+  const current = preview?.snapshot === snapshot ? preview : null;
+  const previewResult = current?.result;
+  const effectiveStatus = sourceIsEmpty ? 'empty' : !current ? 'loading' : previewResult ? 'ready' : 'error';
+  const effectiveActionStatus = current?.action;
+  const canUsePreviewResult = !!previewResult;
+  const setActionStatus = (action: ActionStatus) => {
+    setPreview((previous) => previous?.snapshot === snapshot ? { ...previous, action } : previous);
+  };
 
   const handleCopy = async () => {
     if (!previewResult) return;
@@ -208,7 +199,7 @@ export const WechatPreviewPane = forwardRef<PreviewScrollHandle, WechatPreviewPa
     if (!previewResult) return;
 
     try {
-      const result = await exportHtmlDocument(previewResult.clipboardHtml, fileName, undefined, filePath ? { documentPath: filePath, destination: settings.imageCopyDestination } : undefined);
+      const result = await exportHtmlDocument(previewResult.clipboardHtml, fileName, undefined, filePath);
       setActionStatus({
         target: 'export',
         tone: result === 'cancelled' ? 'muted' : 'ok',
@@ -218,7 +209,7 @@ export const WechatPreviewPane = forwardRef<PreviewScrollHandle, WechatPreviewPa
       });
     } catch (error) {
       console.warn('Failed to export HTML:', error);
-      setActionStatus({ target: 'export', tone: 'error', text: t('wechatPreviewExportError') });
+      setActionStatus({ target: 'export', tone: 'error', text: error instanceof ExportImageError ? error.message : t('wechatPreviewExportError') });
     }
   };
 
@@ -325,7 +316,6 @@ export const WechatPreviewPane = forwardRef<PreviewScrollHandle, WechatPreviewPa
           />
         )}
       </div>
-      <div ref={renderRef} className="wechat-preview-render-source" aria-hidden="true" />
     </aside>
   );
 });

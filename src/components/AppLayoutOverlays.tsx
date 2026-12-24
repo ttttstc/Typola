@@ -14,6 +14,7 @@ type DiffPreview = {
 type AppLayoutOverlaysProps = {
   findVisible: boolean;
   findFocusTarget: 'find' | 'replace';
+  findFocusRequestId: number;
   source: string;
   readOnly: boolean;
   onCloseFind: () => void;
@@ -44,6 +45,7 @@ type AppLayoutOverlaysProps = {
 export function AppLayoutOverlays({
   findVisible,
   findFocusTarget,
+  findFocusRequestId,
   source,
   readOnly,
   onCloseFind,
@@ -71,6 +73,7 @@ export function AppLayoutOverlays({
       <FindReplacePanel
         visible={findVisible}
         focusTarget={findFocusTarget}
+        focusRequestId={findFocusRequestId}
         source={source}
         readOnly={readOnly}
         onClose={onCloseFind}

@@ -101,6 +101,15 @@ describe('AppLayoutChrome editor tab indicator', () => {
     vi.unstubAllGlobals();
   });
 
+  it('外部变更提示不猜测是谁改动文件，并明确保留本地的覆盖含义', () => {
+    const props = makeProps({ externalChangeConflict: { path: 'D:/docs/third.md', ts: 1 } });
+    act(() => root.render(<AppLayoutChrome {...props} />));
+    const alert = host.querySelector('[role="alert"]');
+    expect(alert?.textContent).toContain('外部');
+    expect(alert?.textContent).toContain('覆盖');
+    expect(alert?.textContent).not.toContain('Claude');
+  });
+
   it('moves the active indicator after closing a tab before it', () => {
     const props = makeProps();
     act(() => root.render(<AppLayoutChrome {...props} />));

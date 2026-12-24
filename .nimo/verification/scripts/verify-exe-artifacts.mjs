@@ -133,6 +133,7 @@ async function recordAction(page, feature, label, operation, observation) {
       record.observation = await observation();
     } catch (obsError) {
       record.observationError = obsError instanceof Error ? obsError.message : String(obsError);
+      throw obsError;
     }
   } catch (error) {
     record.status = 'failed';

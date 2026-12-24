@@ -56,7 +56,8 @@ function isDocumentFingerprint(value: unknown): value is DocumentFingerprint {
 }
 
 function lineEndingOf(content: string): LineEnding {
-  return content.includes('\r\n') ? 'CRLF' : 'LF';
+  if (content.includes('\r\n')) return 'CRLF';
+  return content.includes('\r') && !content.includes('\n') ? 'CR' : 'LF';
 }
 
 function stripBom(data: Uint8Array, hasBom: boolean): Uint8Array {
@@ -81,19 +82,27 @@ async function readDocument(path: string, encoding: DefaultEncoding): Promise<{
   lineEnding: LineEnding;
   fingerprint: DocumentFingerprint;
 }> {
-  const data = isTauriRuntime() ? await readDocumentBytes(path) : await readFile(path);
-  const hasBom = hasUtf8Bom(data);
-  const content = decodeText(stripBom(data, hasBom), encoding);
-  let fingerprint = fingerprintFromBytes(data);
+  let data: Uint8Array;
+  let fingerprint: DocumentFingerprint;
   if (isTauriRuntime()) {
-    try {
-      const candidate = await getDocumentFingerprint(path);
-      if (isDocumentFingerprint(candidate)) fingerprint = candidate;
-    } catch {
-      // Reading succeeded; a missing stat only removes the optimization.
+    const { invoke } = await import('@tauri-apps/api/core');
+    const snapshot = await invoke<ArrayBuffer>('read_opened_document_snapshot', { path });
+    // 同一次读取返回小端头长、UTF-8 JSON 指纹和原始文件字节，避免正文和指纹来自不同版本。
+    const headerLength = new DataView(snapshot).getUint32(0, true);
+    const header = new Uint8Array(snapshot, 4, headerLength);
+    const candidate: unknown = JSON.parse(new TextDecoder().decode(header));
+    data = new Uint8Array(snapshot, 4 + headerLength);
+    if (!isDocumentFingerprint(candidate) || candidate.size !== data.byteLength) {
+      throw new Error('文档快照不完整，请重新打开。');
     }
+    fingerprint = candidate;
+  } else {
+    data = await readFile(path);
+    fingerprint = fingerprintFromBytes(data);
   }
-  return { content, encoding, hasBom, lineEnding: lineEndingOf(content), fingerprint };
+  const hasBom = hasUtf8Bom(data);
+  const raw = decodeText(stripBom(data, hasBom), encoding);
+  return { content: raw.replace(/\r\n?/g, '\n'), encoding, hasBom, lineEnding: lineEndingOf(raw), fingerprint };
 }
 
 export async function openFile(encoding: DefaultEncoding = 'UTF-8'): Promise<OpenedFile | null> {
@@ -172,14 +181,16 @@ export async function openFolder(encoding: DefaultEncoding = 'UTF-8'): Promise<O
 export const _lintSentinel = null;
 
 function normalizedContent(file: OpenedFile): string {
-  const content = file.content.replace(/\r\n/g, '\n');
-  return file.lineEnding === 'CRLF' ? content.replace(/\n/g, '\r\n') : content;
+  const content = file.content.replace(/\r\n?/g, '\n');
+  if (file.lineEnding === 'CRLF') return content.replace(/\n/g, '\r\n');
+  return file.lineEnding === 'CR' ? content.replace(/\n/g, '\r') : content;
 }
 
 async function writeDocument(
   path: string,
   file: OpenedFile,
   encoding: DefaultEncoding,
+  expectedFingerprint: DocumentFingerprint | undefined,
 ): Promise<DocumentFingerprint | undefined> {
   if (isTauriRuntime()) {
     const { invoke } = await import('@tauri-apps/api/core');
@@ -190,14 +201,22 @@ async function writeDocument(
         encoding,
         hasBom: encoding === 'UTF-8' && file.hasBom === true,
         lineEnding: file.lineEnding ?? 'LF',
+        expectedFingerprint,
       },
     });
   }
   if (encoding !== 'UTF-8') {
     throw new Error(`${encoding} 编码写入仅支持桌面运行时。`);
   }
-  const data = new TextEncoder().encode(normalizedContent(file));
-  await writeTextFile(path, normalizedContent(file));
+  const content = (file.hasBom ? '\ufeff' : '') + normalizedContent(file);
+  const data = new TextEncoder().encode(content);
+  if (expectedFingerprint) {
+    const current = await getDocumentFingerprint(path);
+    if (current.hash !== expectedFingerprint.hash || current.size !== expectedFingerprint.size) {
+      throw new Error('DOCUMENT_CONFLICT');
+    }
+  }
+  await writeTextFile(path, content);
   return { size: data.byteLength, modifiedAt: null, hash: hashBytes(data) };
 }
 
@@ -209,14 +228,25 @@ export async function getDocumentFingerprint(path: string): Promise<DocumentFing
   return fingerprintFromBytes(await readFile(path));
 }
 
-export async function saveFile(file: OpenedFile, saveAsEncoding: DefaultEncoding = file.encoding ?? 'UTF-8'): Promise<OpenedFile> {
-  if (!file.path) return saveFileAs(file, saveAsEncoding);
+type CheckSaveTarget = (path: string) => { expectedFingerprint?: DocumentFingerprint } | null;
 
-  const fingerprint = await writeDocument(file.path, file, file.encoding ?? 'UTF-8');
+export async function saveFile(
+  file: OpenedFile,
+  saveAsEncoding: DefaultEncoding = file.encoding ?? 'UTF-8',
+  checkTarget?: CheckSaveTarget,
+): Promise<OpenedFile> {
+  if (!file.path) return saveFileAs(file, saveAsEncoding, checkTarget);
+  if (!file.fingerprint) throw new Error('DOCUMENT_CONFLICT');
+
+  const fingerprint = await writeDocument(file.path, file, file.encoding ?? 'UTF-8', file.fingerprint);
   return { ...file, dirty: false, lastSavedContent: file.content, fingerprint };
 }
 
-export async function saveFileAs(file: OpenedFile, encoding: DefaultEncoding = 'UTF-8'): Promise<OpenedFile> {
+export async function saveFileAs(
+  file: OpenedFile,
+  encoding: DefaultEncoding = 'UTF-8',
+  checkTarget?: CheckSaveTarget,
+): Promise<OpenedFile> {
   const path = await save({
     defaultPath: file.name || 'untitled.md',
     filters: [
@@ -227,7 +257,10 @@ export async function saveFileAs(file: OpenedFile, encoding: DefaultEncoding = '
 
   if (!path) return file;
 
-  const fingerprint = await writeDocument(path, file, encoding);
+  const target = checkTarget ? checkTarget(path) : { expectedFingerprint: file.path === path ? file.fingerprint : undefined };
+  if (!target) return file;
+  if (file.path === path && !target.expectedFingerprint) throw new Error('DOCUMENT_CONFLICT');
+  const fingerprint = await writeDocument(path, file, encoding, target.expectedFingerprint);
   const name = fileNameFromPath(path);
 
   return {

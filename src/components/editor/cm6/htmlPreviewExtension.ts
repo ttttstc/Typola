@@ -1,3 +1,4 @@
+import { materializeDocSource } from '../../../services/markdownAnalysisService';
 import { StateField, type Extension } from '@codemirror/state';
 import { Decoration, EditorView, WidgetType } from '@codemirror/view';
 import { sanitizeHtml } from '../../../services/sanitizeService';
@@ -54,7 +55,9 @@ class HtmlWidget extends WidgetType {
 }
 
 function build(state: EditorView['state']) {
-  const source = state.doc.toString(); const ranges = [];
+  const source = materializeDocSource(state);
+  if (!source.includes('<')) return Decoration.none;
+  const ranges = [];
   for (const range of collectRawHtmlRanges(state)) {
     if (state.selection.ranges.some((selection) => selectionIntersects(selection, range.from, range.to))) continue;
     ranges.push(Decoration.replace({ widget: new HtmlWidget(source.slice(range.from, range.to)), block: range.block }).range(range.from, range.to));

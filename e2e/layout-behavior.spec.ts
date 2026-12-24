@@ -67,7 +67,7 @@ test('toolbar hides the app name and keeps draggable space around controls', asy
     titleDrag: true,
     overlayCount: 0,
     fallback: 'manual',
-    groups: ['导航', '文件操作', '插入', 'Markdown 格式', '视图与外观', '导航设置', '文档模式'],
+    groups: ['导航', '文件操作', '插入', 'Markdown 格式', '视图与外观', '导航设置', '文档模式', '右侧面板'],
   }));
   expect(toolbarState.centerOffset).toBeLessThanOrEqual(1);
   await expect(page.getByRole('button', { name: '大纲', exact: true })).toHaveCount(0);
@@ -184,7 +184,7 @@ test('HTML preview uses the shared right panel and is mutually exclusive with Wo
   const wordButton = viewToolbar.getByRole('button', { name: 'Word 预览' });
   const htmlButton = viewToolbar.getByRole('button', { name: 'HTML 预览' });
 
-  await expect(editor).toBeVisible();
+  await expect(editor.locator('.cm-editor')).toBeVisible();
   await htmlButton.click();
   await expect(page.locator('.wechat-preview-panel')).toBeVisible();
   await expect(page.locator('.word-preview-panel')).toHaveCount(0);
@@ -1124,14 +1124,14 @@ test('settings modal first frame is non-blank after cache is cleared', async ({ 
   await expect(page.locator('.settings-modal-content')).toBeVisible();
 });
 
-test('status bar shows the no-file placeholder and keeps a fixed height when no document is open', async ({ page }) => {
+test('status bar shows the initial untitled document and keeps a fixed height', async ({ page }) => {
   await page.goto('/');
 
   const statusBar = page.locator('.status-bar');
   await expect(statusBar).toBeVisible();
 
   const path = page.locator('.status-path');
-  await expect(path).toHaveText('未打开文件');
+  await expect(path).toHaveText('未命名');
 
   const box = await statusBar.boundingBox();
   expect(box?.height ?? 0).toBeLessThanOrEqual(22);

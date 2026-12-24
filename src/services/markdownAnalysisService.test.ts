@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   analyzeMarkdown,
+  navigationHeadings,
   _clearMarkdownAnalysisCacheForTests,
   clearMarkdownAnalysisCache,
   findMarkdownLinkAt,
@@ -11,6 +12,24 @@ import {
   markdownBlockAt,
   detectFrontmatter,
 } from './markdownAnalysisService';
+
+it('长文导航标题与完整解析保持相同顺序、文字和位置', () => {
+  const dense = Array.from({ length: 2000 }, (_, i) => `## 小节 ${i} ##\n\n正文 [链接](url)\n`).join('\n');
+  for (const source of [
+    dense, '### 标题\r\n正文\r\n# 二', '---\ntitle: draft\n---\n# 标题',
+    '~~~md\n# 示例\n~~~\n# 正文', '多行\n标题\n===\n\n> ## 引用',
+    '正文\n    # 代码\n\n- # 列表\n', '# 单行\n\n段落\n---',
+  ]) {
+    const pick = ({ from, to, text, level }: { from: number; to: number; text: string; level: number }) => ({ from, to, text, level });
+    const analysis = analyzeMarkdown(source);
+    expect(navigationHeadings(source).map(pick)).toEqual(analysis.headings.map(pick));
+    if (source === dense) {
+      expect(analysis.headings.at(-1)?.lineFrom).toBe(7997);
+      expect(analysis.links.at(-1)?.lineTo).toBe(7999);
+      expect(analysis.foldSections[0].to).toBe(analysis.headings[1].from);
+    }
+  }
+});
 
 const fixture = [
   '# 总览',

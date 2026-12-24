@@ -2,6 +2,17 @@
 
 Typola 是基于 Tauri v2 的桌面 Markdown 编辑器，技术栈：React 19、TypeScript、Vite 8、CodeMirror 6、remark/rehype 导出渲染器、Rust 后端。
 
+## 编辑、分析和持久化的边界
+
+- 每个打开的文档使用稳定的标签 ID。写作和源码共享 CM6 事务、选区和撤销历史。切换时保存会话，恢复时核对源文，关闭时释放。React 持有标签、版本、保存状态和冲突，后台写入完成只能更新发起写入的版本。候选稿保存历史快照后再次核对路径与正文。
+- 自动保存默认关闭。开启后，编辑停止 800 毫秒尝试保存；同一版本失败后每隔 800 毫秒重试，连续三次失败则暂停并保留未保存状态。切换文档或继续编辑时取消旧版本尚未开始的重试。
+- 另存为和重命名在进程内预占相关目标路径，重命名同时预占原路径，避免不同标签的文件操作互相覆盖。文件系统仍可能被其他进程修改，冲突检查不构成跨进程锁。
+- 更新检查保留 Tauri updater 的版本查询。由于 Windows 安装器会直接退出应用，当前更新入口提示用户先保存、关闭 Typola，再前往发行页面手动下载安装；应用内不调用安装或重启命令。
+- 统计、目录和折叠共用标题位置。达到 65,536 个 UTF-16 代码单元时，停输 180 毫秒后交给模块 Worker 处理，文档变更会取消旧任务。只接收同一文档、同一输入的结果。等待期间由 CM6 映射已有标题位置。Worker 不可用时回到同步分析。超长差异先剥离公共前后缀，剩余范围仍过大时按块展示，避免构造完整二次方矩阵。
+- Vite 的 `config/vite-plugin-atomic-viewport.ts` 适配固定版本的 atomic-editor 和 codemirror-markdown-tables。行内预览按视口遍历，表格展示层的列宽填充与未编辑单元格源码分离。上游表格模型无法保留超过表头列数的单元格，这类内容保留为可编辑 Markdown，修正表头后再使用表格控件。上游代码匹配失败会中止构建。升级时核对选择、滚动、输入、表格和逐字保存回归。
+- `read_opened_document_snapshot` 一次返回 4 字节小端头长度、JSON 指纹头与原文件字节。普通保存、制品覆盖与撤销校验预期指纹。Rust 在临时文件落盘后、原子替换前再次核对磁盘，冲突返回 `DOCUMENT_CONFLICT`。进程内串行提交无法锁住其他程序的写入。另存与重命名成功直接刷新工作区树，无需扩大 AI 输出目录的监听范围。
+- 工具栏与右栏的 HTML 导出使用相同的渲染器、预设与图片嵌入服务。桌面端 `read_export_image` 校验路径范围和图片文件签名。WebView2 通过 Tauri IPC 读取本地二进制资源。
+
 ## Core Shape
 
 - `src/app/AppLayout.tsx` owns the document lifecycle, lightweight opened-file tab state, editor mode, preview panels, update flow, and terminal panel visibility.
@@ -50,11 +61,7 @@ Typola 是基于 Tauri v2 的桌面 Markdown 编辑器，技术栈：React 19、
 
 - File open paths can come from the native open dialog, drag/drop, OS file association, second-instance forwarding, or reopen-last-file.
 
-- `read_opened_document`, `stat_opened_document`, and `write_opened_document` are controlled Rust commands for supported document types. The write command receives the tab's encoding, BOM, and line-ending metadata, writes a same-directory temporary file, preserves the existing Unix mode when replacing an existing target, flushes it, and atomically replaces the target. `saveFileAs` uses the same command with the current default encoding in Tauri builds, so unsupported extensions are rejected consistently.
-
-- `rename_opened_document` renames an already-saved writable document within its current directory. The frontend exposes it from the title/tab rename dialog and syncs the resulting path, file type, recent files, and active document state.
-
-- `read_opened_document` and `write_opened_document` are the controlled Rust read/write path for supported document types. `saveFileAs` uses the same Rust write command in Tauri builds, so unsupported extensions are rejected consistently.
+- `read_opened_document`, `stat_opened_document`, and `write_opened_document` are controlled Rust commands for supported document types. The editor normalizes text internally and preserves uniform LF, CRLF, or CR line endings along with encoding and BOM metadata when saving. Mixed line-ending files are normalized to one detected style. The write command writes a same-directory temporary file, preserves the existing Unix mode when replacing an existing target, flushes it, and atomically replaces the target. `saveFileAs` uses the same command with the current default encoding in Tauri builds, so unsupported extensions are rejected consistently.
 
 - `rename_opened_document` renames an already-saved writable document within its current directory. The frontend exposes it from the title/tab rename dialog and syncs the resulting path, file type, recent files, and active document state.
 
@@ -236,7 +243,7 @@ The terminal is implemented with Tauri commands plus event streaming:
 
 - Tag releases require `vX.Y.Z` to match `VERSION` and a commit in `main` history. The tagged commit must change `VERSION` relative to its first parent; unchanged commit/version pairs fail before build. CI synchronizes all derived versions from `VERSION`, verifies them, then builds. The manual package workflow can publish only the latest `main` commit, applies the same version-change rule, refuses existing tags/releases, and otherwise remains available for build-only artifacts.
 
-- The frontend owns one update state machine (`idle`, `checking`, `available`, `downloading`, `ready`, `installing`, `error`). Automatic checks only surface the non-modal update card; the About section also offers explicit update/ignore actions whenever a version is available. Installation checks unsaved documents before download and again if the document revision changes during download. GitHub release metadata checks use a 30-second request timeout to tolerate the official endpoint's redirects and slow first connections; network errors remain visible in the About section for manual checks. Settings toggles share `SettingsToggle`, exposing both `aria-pressed` and a localized visible On/Off state.
+- The frontend update state machine handles checking, available, ignored and error states. Automatic checks surface a non-modal update card; the About section also offers download/ignore actions. Both distribution types direct users to the release page after advising them to save their documents and close Typola. GitHub release metadata checks use a 30-second request timeout; network errors remain visible in the About section. Settings toggles share `SettingsToggle`, exposing both `aria-pressed` and a localized visible On/Off state.
 
 - Portable builds are produced by `scripts/build-portable.mjs` and include `.typola-portable`; the read-only `get_distribution_kind` command checks this marker beside the executable.
 

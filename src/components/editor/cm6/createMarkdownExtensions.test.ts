@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { EditorState } from '@codemirror/state';
+import { EditorState, Transaction } from '@codemirror/state';
+import { history, undo } from '@codemirror/commands';
 import { EditorView } from '@codemirror/view';
 import { createMarkdownExtensions } from './createMarkdownExtensions';
 import {
@@ -420,6 +421,25 @@ describe('createMarkdownExtensions format keymap', () => {
       cancelable: true,
     }));
   }
+
+  it('重做替换输入后光标回到新文字末尾，继续输入不覆盖新文字', () => {
+    const parent = document.createElement('div');
+    document.body.appendChild(parent);
+    view = new EditorView({
+      state: EditorState.create({
+        doc: '首abc尾',
+        selection: { anchor: 1, head: 4 },
+        extensions: [history(), ...createMarkdownExtensions({ fontFamily: 'monospace', fontSize: 14, tabSize: 4, wordWrap: true })],
+      }),
+      parent,
+    });
+    view.dispatch({ ...view.state.replaceSelection('X'), annotations: Transaction.userEvent.of('input.type') });
+    expect(undo(view)).toBe(true);
+    pressKey(view, 'y', 89);
+    expect(view.state.selection.main).toMatchObject({ anchor: 2, head: 2 });
+    view.dispatch({ ...view.state.replaceSelection('Y'), annotations: Transaction.userEvent.of('input.type') });
+    expect(view.state.doc.toString()).toBe('首XY尾');
+  });
 
   it('Mod-Shift-K inserts a fenced code block', () => {
     ({ view } = createKeymapView('正文'));

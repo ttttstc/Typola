@@ -85,7 +85,24 @@ describe('CM6 Markdown table integration', () => {
 
     expect(cells).toHaveLength(2);
     expect(Array.from(cells).every((cell) => cell.textContent === '')).toBe(true);
-    expect(view.state.doc.toString()).toContain('|   |   |');
+    expect(view.state.doc.toString()).toContain(source);
+  });
+
+  it('编辑正文不顺带对齐未编辑的表格', () => {
+    const source = '开头\n\n| 表头一 | 表头二 |\n| --- | --- |\n| 甲 | 乙 |\n\n结尾';
+    view = createView(source);
+    expect(table(view).querySelectorAll('tbody .tbl-cell')).toHaveLength(2);
+    view.dispatch({ changes: { from: view.state.doc.length, insert: '！' } });
+    expect(view.state.doc.toString()).toBe(source + '！');
+  });
+
+  it('表格的额外列不被控件静默截断，原文仍可编辑', () => {
+    const source = '前\n\n| A | B |\n| --- | --- |\n| 少一 |\n| 多一 | 二 | KEEP_EXTRA |\n\n后';
+    view = createView(source);
+    expect(view.contentDOM.querySelector('.tbl-table')).toBeNull();
+    const at = source.indexOf('少一') + '少一'.length;
+    view.dispatch({ changes: { from: at, insert: '改' } });
+    expect(view.state.doc.toString()).toBe(source.replace('少一', '少一改'));
   });
 
   it('renders escaped pipes as cell text while preserving source escaping', () => {

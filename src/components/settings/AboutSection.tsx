@@ -45,7 +45,6 @@ export function AboutSection({
   const canChooseUpdate = Boolean(
     availableUpdate
       && (updateState.phase === 'available'
-        || updateState.phase === 'ready'
         || updateState.phase === 'ignored'
         || hasLocalPendingUpdate),
   );
@@ -159,7 +158,7 @@ export function AboutSection({
                 >
                   {updateState.phase === 'ignored'
                     ? t('updateShowAgain')
-                    : updateState.phase === 'ready' ? t('updateRelaunch') : t('updateApply')}
+                    : t('updateApply')}
                 </button>
                 {updateState.phase !== 'ignored' && (
                   <button type="button" className="secondary-action-button" onClick={handleIgnoreUpdate}>

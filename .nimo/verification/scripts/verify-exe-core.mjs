@@ -244,6 +244,7 @@ async function recordAction(page, feature, label, operation, observation, option
       record.observation = await observation();
     } catch (obsError) {
       record.observationError = obsError instanceof Error ? obsError.message : String(obsError);
+      throw obsError;
     }
   } catch (error) {
     record.status = 'failed';
@@ -1587,7 +1588,7 @@ async function main() {
       },
       async () => ({
         cellCount: await page.locator('.tbl-cell').count(),
-        source: await page.locator('.cm-content').textContent(),
+        source: await page.locator('.editor-pane > .cm-theme-light > .cm-editor > .cm-scroller > .cm-content').textContent(),
       }),
     );
     await captureUi(page, 'd09-table-insert');
@@ -1617,7 +1618,7 @@ async function main() {
       },
       async () => ({
         cellCount: await page.locator('.tbl-cell').count(),
-        source: await page.locator('.cm-content').textContent(),
+        source: await page.locator('.editor-pane > .cm-theme-light > .cm-editor > .cm-scroller > .cm-content').textContent(),
       }),
     );
     await captureUi(page, 'd10-table-edit');
@@ -2241,7 +2242,7 @@ async function main() {
         if (await tocClose.count()) await tocClose.click();
       },
       async () => ({
-        tocButtonReachable: await tocBtn.count() >= 1,
+        tocButtonReachable: await page.getByRole('button', { name: '查看大纲', exact: true }).count() >= 1,
         tocEntryCount: await page.locator('.floating-toc-item').count(),
       }),
     );
@@ -2311,7 +2312,7 @@ async function main() {
         // 切回阅读模式
         await page.getByRole('button', { name: '阅读模式', exact: true }).click().catch(() => {});
       },
-      async () => ({ flowButtonExists: await flowBtn.count() }),
+      async () => ({ flowButtonExists: await page.getByRole('button', { name: '心流模式', exact: true }).count() }),
     );
 
     await deepAction(
@@ -2330,7 +2331,7 @@ async function main() {
         assert.ok(after === before, `检视模式切换改了 source：${before} -> ${after}`);
         await page.getByRole('button', { name: '阅读模式', exact: true }).click().catch(() => {});
       },
-      async () => ({ reviewButtonExists: await reviewBtn.count() }),
+      async () => ({ reviewButtonExists: await page.getByRole('button', { name: '检视模式', exact: true }).count() }),
     );
 
     await deepAction(

@@ -1,5 +1,4 @@
-import { Fragment, useCallback, useLayoutEffect, useRef, useState, type ComponentProps, type CSSProperties, type MutableRefObject, type ReactNode } from 'react';
-import { useAutoAnimate } from '@formkit/auto-animate/react';
+import { Fragment, useLayoutEffect, useRef, useState, type ComponentProps, type CSSProperties, type MutableRefObject, type ReactNode } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { FolderOpen, Sparkles, BookOpenText, Newspaper, X } from 'lucide-react';
 import { Toolbar } from './Toolbar';
@@ -152,20 +151,9 @@ export function AppLayoutChrome({
   statusBarNode,
 }: AppLayoutChromeProps) {
   const shouldReduceMotion = useReducedMotion();
-  const [tabsRef] = useAutoAnimate<HTMLDivElement>({
-    duration: shouldReduceMotion ? 0 : 180,
-    easing: 'ease-out',
-  });
-  const supportsWebAnimations = typeof Element !== 'undefined'
-    && typeof Element.prototype.animate === 'function';
   const leftRailIndicator = useActiveTabIndicator<HTMLDivElement>(leftRailMode);
   const editorTabIndicator = useActiveTabIndicator<HTMLDivElement>(activeTabId, openTabs.map((tab) => tab.id).join('\u0000'));
   const rightRailIndicator = useActiveTabIndicator<HTMLDivElement>(rightPanelMode);
-  const editorTabContainerRef = editorTabIndicator.containerRef;
-  const setEditorTabbarRef = useCallback((node: HTMLDivElement | null) => {
-    editorTabContainerRef.current = node;
-    if (supportsWebAnimations) tabsRef(node);
-  }, [editorTabContainerRef, supportsWebAnimations, tabsRef]);
 
   return (
     <MotionProvider>
@@ -252,22 +240,22 @@ export function AppLayoutChrome({
                 style={{ overflow: 'hidden' }}
               >
                 <span className="external-change-text">
-                  Claude 改了这个文件,你有未保存修改
+                  文件已在外部修改，请选择要保留的版本。
                 </span>
                 <button type="button" onClick={onViewDiff}>
                   查看差异
                 </button>
                 <button type="button" onClick={onAcceptExternal}>
-                  用 Claude 的版本
+                  采用外部版本
                 </button>
                 <button type="button" onClick={onKeepMine}>
-                  保留我的
+                  保存时用我的版本覆盖
                 </button>
               </motion.div>
             )}
           </AnimatePresence>
           {shouldShowTabbar && (
-            <div ref={setEditorTabbarRef} className="editor-tabbar" role="tablist" aria-label="打开的文件">
+            <div ref={editorTabIndicator.containerRef} className="editor-tabbar" role="tablist" aria-label="打开的文件">
               {editorTabIndicator.indicatorStyle && (
                 <span className="tab-motion-indicator editor-tab-indicator" style={editorTabIndicator.indicatorStyle} aria-hidden="true" />
               )}

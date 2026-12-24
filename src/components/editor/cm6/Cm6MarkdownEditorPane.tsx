@@ -2,7 +2,7 @@ import { forwardRef, useCallback, useEffect, useMemo, useRef, useState } from 'r
 import type { EditorView } from '@codemirror/view';
 import '@atomic-editor/editor/styles.css';
 import 'katex/dist/katex.min.css';
-import { EditorPane, type ImageInsertRequest, type SourceHeadingScrollRequest } from '../../EditorPane';
+import { EditorPane, type EditorSessions, type ImageInsertRequest, type SourceHeadingScrollRequest } from '../../EditorPane';
 import type { SelectionActionId } from '../../../services/agent/selectionActions';
 import type { SelectionAnchor } from '../../../services/agent/types';
 import type { TypolaEditorKernel } from '../../../types/editorCore';
@@ -16,10 +16,15 @@ import {
 import type { PreviewHeadingChange } from './previewSyncExtension';
 import type { FoldKey } from '../../../services/headingFoldService';
 import type { ReviewComment } from '../../../services/review/reviewState';
-import type { MarkdownLink, MarkdownTask } from '../../../services/markdownAnalysisService';
 import { EditorPanePaperBackground } from './EditorPanePaperBackground';
 
+import { resolveHeadings } from './headingFoldExtension';
+import { BACKGROUND_ANALYSIS_LENGTH, materializeDocSource, type HeadingPosition, type MarkdownLink, type MarkdownTask } from '../../../services/markdownAnalysisService';
+
 type Cm6MarkdownEditorPaneProps = {
+  resolvedHeadings?: readonly HeadingPosition[];
+  documentId?: string;
+  sessions?: EditorSessions;
   mode?: 'source' | 'wysiwyg';
   source: string;
   onChange: (value: string) => void;
@@ -59,6 +64,7 @@ export const Cm6MarkdownEditorPane = forwardRef<TypolaEditorKernel, Cm6MarkdownE
   function Cm6MarkdownEditorPane(props, ref) {
     const {
       mode = 'wysiwyg',
+      resolvedHeadings,
       onPreviewHeadingChange,
       foldedHeadings: foldedHeadingsProp,
       onFoldChange,
@@ -172,12 +178,21 @@ export const Cm6MarkdownEditorPane = forwardRef<TypolaEditorKernel, Cm6MarkdownE
       }, livePreviewCompartments);
     }, [livePreviewCompartments, mode, reviewComments, rest.filePath, settings.editorFontSize, settings.editorFrontmatterFoldEnabled, settings.editorTypewriterMode, settings.locale, settings.themeId, stableFoldChange, stableOpenLink, stablePreviewHeadingChange, stableTaskToggle, stableZoomChange]);
 
+    useEffect(() => {
+      const view = editorViewRef.current;
+      if (!view || !resolvedHeadings || rest.source.length < BACKGROUND_ANALYSIS_LENGTH) return;
+      if (materializeDocSource(view.state) !== rest.source) return;
+      view.dispatch({ effects: resolveHeadings.of(resolvedHeadings) });
+    }, [resolvedHeadings, rest.source]);
+
+    const appliedConfiguration = useRef(reconfigureLivePreview);
     const handleEditorReady = useCallback((view: EditorView) => {
       editorViewRef.current = view;
-      reconfigureLivePreview();
-    }, [reconfigureLivePreview]);
+    }, []);
 
     useEffect(() => {
+      if (!editorViewRef.current || appliedConfiguration.current === reconfigureLivePreview) return;
+      appliedConfiguration.current = reconfigureLivePreview;
       reconfigureLivePreview();
     }, [reconfigureLivePreview]);
 

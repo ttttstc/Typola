@@ -135,6 +135,23 @@ describe('cm6 PR3 — 图片插入位置 + 加载失败回退', () => {
       expect(wrap!.dataset.imageSrc).toBe('https://broken.example/missing.png');
     });
 
+    it('图片在异步解析后加载成功时清除失败状态', () => {
+      view = createView('![alt](./assets/image.png)');
+      view.dispatch({ selection: { anchor: view.state.doc.length } });
+      const wrap = view.contentDOM.querySelector<HTMLElement>('.cm-atomic-image');
+      const image = wrap?.querySelector('img');
+      expect(image).toBeTruthy();
+
+      image!.dispatchEvent(new Event('error'));
+      expect(wrap!.classList.contains('cm-atomic-image--failed')).toBe(true);
+      image!.dispatchEvent(new Event('load'));
+
+      expect(wrap!.classList.contains('cm-atomic-image--failed')).toBe(false);
+      expect(wrap!.hasAttribute('aria-invalid')).toBe(false);
+      expect(wrap!.dataset.imageAlt).toBeUndefined();
+      expect(wrap!.dataset.imageSrc).toBeUndefined();
+    });
+
     it('非 img 元素的 error 事件不影响 wrap', () => {
       view = createView('![a](b.png)\n\n![c](d.png)');
 

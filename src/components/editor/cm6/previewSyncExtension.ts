@@ -1,6 +1,7 @@
 import { EditorState, type Extension } from '@codemirror/state';
-import { EditorView, ViewPlugin } from '@codemirror/view';
-import { analyzeMarkdownState } from '../../../services/markdownAnalysisService';
+import { headingsField } from './headingFoldExtension';
+import { EditorView, ViewPlugin, type ViewUpdate } from '@codemirror/view';
+import { stateHeadings } from '../../../services/markdownAnalysisService';
 
 export type PreviewHeadingChange = {
   index: number;
@@ -15,8 +16,8 @@ type PreviewSyncOptions = {
 const SCROLL_THROTTLE_MS = 200;
 
 /** 在 doc 中收集所有 ATXHeading(#, ##, ...)的 [from, level] 列表。 */
-function collectHeadings(state: EditorState): Array<{ from: number; level: number }> {
-  return analyzeMarkdownState(state).headings.map(({ from, level }) => ({ from, level }));
+function collectHeadings(state: EditorState): ReadonlyArray<{ from: number; level: number }> {
+  return state.field(headingsField, false) ?? stateHeadings(state);
 }
 
 /** 给定 scrollTop 像素位置,找当前可见 heading + 段内比例(0..1)。
@@ -24,7 +25,7 @@ function collectHeadings(state: EditorState): Array<{ from: number; level: numbe
  *  用 lineBlock 的 .top 坐标计算 withinRatio 最直观、跟预览 heading DOM 也对得上。 */
 function findHeadingAtScroll(
   view: EditorView,
-  headings: Array<{ from: number; level: number }>,
+  headings: ReadonlyArray<{ from: number; level: number }>,
 ): PreviewHeadingChange {
   if (headings.length === 0) return { index: -1, withinRatio: 0 };
   const scrollTop = view.scrollDOM.scrollTop;
@@ -71,8 +72,7 @@ export function previewSyncExtension(options: PreviewSyncOptions = {}): Extensio
   return ViewPlugin.fromClass(class {
     private rafId: number | null = null;
     private scrollTimerId: number | null = null;
-    private headings: Array<{ from: number; level: number }> = [];
-    private headingsKey: string | null = null;
+    private headings: ReadonlyArray<{ from: number; level: number }> = [];
     private destroyed = false;
     private readonly view: EditorView;
 
@@ -83,11 +83,7 @@ export function previewSyncExtension(options: PreviewSyncOptions = {}): Extensio
     }
 
     private refreshHeadings(state: EditorState): void {
-      const analysis = analyzeMarkdownState(state);
-      const nextKey = `${state.doc.length}:${analysis.sourceHash}`;
-      if (nextKey === this.headingsKey) return;
-      this.headingsKey = nextKey;
-      this.headings = analysis.headings.map(({ from, level }) => ({ from, level }));
+      this.headings = collectHeadings(state);
     }
 
     private emit(view: EditorView): void {
@@ -119,9 +115,9 @@ export function previewSyncExtension(options: PreviewSyncOptions = {}): Extensio
       }, SCROLL_THROTTLE_MS);
     };
 
-    update(update: { docChanged: boolean; viewportChanged: boolean; view: EditorView }) {
-      if (!onChange || (!update.docChanged && !update.viewportChanged)) return;
-      if (update.docChanged) {
+    update(update: ViewUpdate) {
+      if (!onChange) return;
+      if (update.docChanged || update.startState.field(headingsField, false) !== update.state.field(headingsField, false)) {
         this.cancelScrollSchedule();
         this.refreshHeadings(update.view.state);
         queueMicrotask(() => {
