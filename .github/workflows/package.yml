@@ -97,6 +97,18 @@ jobs:
           includeUpdaterJson: false
           args: '--config src-tauri/tauri.updater.conf.json'
 
+      - name: Apply release notes
+        if: inputs.publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TYPOLA_RELEASE_VERSION: ${{ inputs.version }}
+        shell: pwsh
+        run: |
+          $notes = "docs/version-notes/v$($env:TYPOLA_RELEASE_VERSION).md"
+          if (-not (Test-Path -LiteralPath $notes -PathType Leaf)) { throw "Release notes not found: $notes" }
+          gh release edit "v$($env:TYPOLA_RELEASE_VERSION)" --notes-file $notes
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to apply release notes' }
+
       - name: Create and upload updater manifest
         if: inputs.publish
         env:
