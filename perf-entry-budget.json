@@ -1,12 +1,12 @@
 {
   "_meta": {
-    "capturedAt": "2026-12-23 17:14",
+    "capturedAt": "2026-12-23 18:08",
     "source": "dist/index.html"
   },
   "totalGzipKb": 343.21,
   "entryCount": 10,
   "entries": {
-    "assets/index-BfSvv38q.js": 200.02,
+    "assets/index-DzJuylWh.js": 200.01,
     "assets/rolldown-runtime-BM3Ffeng.js": 0.66,
     "assets/tauri-vendor-CNsRTKKK.js": 7.23,
     "assets/react-vendor-Cy1Chl5k.js": 57.59,
