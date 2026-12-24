@@ -243,6 +243,8 @@ The terminal is implemented with Tauri commands plus event streaming:
 
 - Tag releases require `vX.Y.Z` to match `VERSION` and a commit in `main` history. The tagged commit must change `VERSION` relative to its first parent; unchanged commit/version pairs fail before build. CI synchronizes all derived versions from `VERSION`, verifies them, then builds. The manual package workflow can publish only the latest `main` commit, applies the same version-change rule, refuses existing tags/releases, and otherwise remains available for build-only artifacts.
 
+- 手动发布时，流水线要求存在对应的 `docs/version-notes/v<版本号>.md`，并在草稿公开前将其写入发行说明；文件缺失或写入失败会停止发布。
+
 - The frontend update state machine handles checking, available, ignored and error states. Automatic checks surface a non-modal update card; the About section also offers download/ignore actions. Both distribution types direct users to the release page after advising them to save their documents and close Typola. GitHub release metadata checks use a 30-second request timeout; network errors remain visible in the About section. Settings toggles share `SettingsToggle`, exposing both `aria-pressed` and a localized visible On/Off state.
 
 - Portable builds are produced by `scripts/build-portable.mjs` and include `.typola-portable`; the read-only `get_distribution_kind` command checks this marker beside the executable.
